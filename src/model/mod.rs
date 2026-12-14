@@ -13,6 +13,7 @@ pub mod theme;
 pub mod token;
 pub mod dungeon;
 pub mod geometry;
+pub mod layout_ops;
 pub mod decor_light;
 pub mod hex;
 

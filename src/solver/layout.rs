@@ -382,6 +382,9 @@ pub fn solve_layout(
     if graph.rooms.is_empty() {
         return Err("No rooms to layout".to_string());
     }
+    if let Some(cycle) = graph.containment_cycle() {
+        return Err(cycle);
+    }
     use crate::solver::placement::Problem;
 
     // Containers first, innermost out: lay out each one's children, then size the
@@ -392,7 +395,14 @@ pub fn solve_layout(
     let mut containers: Vec<&Room> = graph.rooms.iter().filter(|r| graph.is_container(&r.id)).collect();
     containers.sort_by_key(|r| std::cmp::Reverse(graph.nesting_depth(&r.id)));
     for c in containers {
-        let children: Vec<String> = graph.children_of(&c.id).into_iter().map(str::to_string).collect();
+        let mut seen_children = HashSet::new();
+        let children: Vec<String> = graph.children_of(&c.id).into_iter()
+            .filter(|id| graph.room_by_id(id).is_some() && seen_children.insert(*id))
+            .map(str::to_string)
+            .collect();
+        if children.is_empty() {
+            continue;
+        }
         let problem = Problem::new(graph, children, &sizes, gap, previous);
         let (_, layouts) = problem.solve();
         let Some(rects) = layouts.first() else { continue };
@@ -425,7 +435,18 @@ pub fn solve_layout(
     };
 
     // Place a room, noting any length limits it breaks, then everything inside it
-    fn place(state: &mut PlacementState, ctx: &PlacementContext, inner: &HashMap<String, Vec<(String, GridRect, FloorAssignment)>>, id: &str, rect: GridRect, floor: FloorAssignment) {
+    fn place<'a>(
+        state: &mut PlacementState,
+        ctx: &PlacementContext,
+        inner: &'a HashMap<String, Vec<(String, GridRect, FloorAssignment)>>,
+        id: &'a str,
+        rect: GridRect,
+        floor: FloorAssignment,
+        visiting: &mut HashSet<&'a str>,
+    ) {
+        if !visiting.insert(id) {
+            return;
+        }
         let violations = collect_violations(id, rect, state, ctx);
         state.place_room(id, rect, floor);
         if let Some(rl) = state.layout.rooms.last_mut() {
@@ -433,8 +454,9 @@ pub fn solve_layout(
         }
         for (cid, r, f) in inner.get(id).into_iter().flatten() {
             let r = GridRect { x: r.x + rect.x, y: r.y + rect.y, ..*r };
-            place(state, ctx, inner, cid, r, *f);
+            place(state, ctx, inner, cid.as_str(), r, *f, visiting);
         }
+        visiting.remove(id);
     }
 
     // The search scores layouts on straight-line estimates; route the best few for real
@@ -442,10 +464,11 @@ pub fn solve_layout(
     let mut best: Option<((usize, i32), SpatialLayout, Vec<StoredEdge>)> = None;
     for rects in candidates.iter().take(ROUTED_CANDIDATES) {
         let mut state = PlacementState::new();
+        let mut visiting = HashSet::new();
         for &i in &order {
             let r = rects[i];
             let rect = GridRect { x: r.x, y: r.y, w: r.w as u32, h: r.h as u32 };
-            place(&mut state, &ctx, &inner, problem.room_id(i), rect, problem.floor(i));
+            place(&mut state, &ctx, &inner, problem.room_id(i), rect, problem.floor(i), &mut visiting);
         }
         let mut routing = graph.clone();
         match previous {
@@ -517,6 +540,9 @@ pub fn relocate_exits(graph: &mut DungeonGraph, old: &SpatialLayout, new: &Spati
                 e.y += (n.y - o.y) as f32;
                 continue;
             }
+            if o.width == 0 || o.height == 0 {
+                continue;
+            }
             let half_snap = |v: f32| (v * 2.0).round() / 2.0;
             let fx = ((e.x - o.x as f32) / o.width as f32).clamp(0.0, 1.0);
             let fy = ((e.y - o.y as f32) / o.height as f32).clamp(0.0, 1.0);
@@ -525,7 +551,7 @@ pub fn relocate_exits(graph: &mut DungeonGraph, old: &SpatialLayout, new: &Spati
             let (x, y) = (fx * nw, fy * nh);
             let (x, y) = [(x, 0.0, y), (x, nh, nh - y), (0.0, y, x), (nw, y, nw - x)]
                 .into_iter()
-                .min_by(|a, b| a.2.partial_cmp(&b.2).unwrap())
+                .min_by(|a, b| a.2.total_cmp(&b.2))
                 .map(|(x, y, _)| (x, y))
                 .unwrap();
             *e = ExitPos { x: n.x as f32 + half_snap(x), y: n.y as f32 + half_snap(y) };
@@ -683,16 +709,21 @@ pub fn solve_incremental(
                         consider(GridRect { x, y, w: tw, h: th }, &mut best);
                     }
                 }
-                // Ring by ring out from the target, a few rings past the first fit
+                // Ring by ring out from the target, walking only the 4 perimeter edges
                 let (tx, ty) = ((target.0 - tw as f32 / 2.0).round() as i32, (target.1 - th as f32 / 2.0).round() as i32);
                 let mut stop_at = MAX_GUIDE_RADIUS;
                 let mut radius = 0;
                 while radius <= stop_at {
-                    for dy in -radius..=radius {
+                    if radius == 0 {
+                        consider(GridRect { x: tx, y: ty, w: tw, h: th }, &mut best);
+                    } else {
                         for dx in -radius..=radius {
-                            if dx.abs().max(dy.abs()) == radius {
-                                consider(GridRect { x: tx + dx, y: ty + dy, w: tw, h: th }, &mut best);
-                            }
+                            consider(GridRect { x: tx + dx, y: ty - radius, w: tw, h: th }, &mut best);
+                            consider(GridRect { x: tx + dx, y: ty + radius, w: tw, h: th }, &mut best);
+                        }
+                        for dy in -(radius - 1)..=(radius - 1) {
+                            consider(GridRect { x: tx - radius, y: ty + dy, w: tw, h: th }, &mut best);
+                            consider(GridRect { x: tx + radius, y: ty + dy, w: tw, h: th }, &mut best);
                         }
                     }
                     if best.is_some() && stop_at == MAX_GUIDE_RADIUS {
@@ -902,7 +933,7 @@ impl<'a> GraphGuide<'a> {
                 (d, (am.0 + (g.0 - ag.0) * self.scale.0, am.1 + (g.1 - ag.1) * self.scale.1))
             })
             .collect();
-        near.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
         near.truncate(Self::NEAREST);
         // Nearer anchors count for more
         let weights: Vec<f32> = near.iter().map(|(d, _)| 1.0 / (d + 1.0)).collect();

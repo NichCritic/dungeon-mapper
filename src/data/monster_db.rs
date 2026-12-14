@@ -476,22 +476,18 @@ fn apply_wildcard_ops(monster: &mut Map<String, Value>, ops: &Value) {
 
 /// Recursively replace text within a JSON value.
 fn replace_text_in_value(val: &mut Value, find: &str, replace: &str, case_insensitive: bool) {
+    if find.is_empty() {
+        return;
+    }
     match val {
         Value::String(s) => {
             if case_insensitive {
-                // Case-insensitive replace
-                let lower = s.to_lowercase();
-                let find_lower = find.to_lowercase();
-                let mut result = String::with_capacity(s.len());
-                let mut search_start = 0;
-                while let Some(pos) = lower[search_start..].find(&find_lower) {
-                    let abs_pos = search_start + pos;
-                    result.push_str(&s[search_start..abs_pos]);
-                    result.push_str(replace);
-                    search_start = abs_pos + find.len();
+                if let Ok(re) = regex::RegexBuilder::new(&regex::escape(find))
+                    .case_insensitive(true)
+                    .build()
+                {
+                    *s = re.replace_all(s, regex::NoExpand(replace)).into_owned();
                 }
-                result.push_str(&s[search_start..]);
-                *s = result;
             } else {
                 *s = s.replace(find, replace);
             }

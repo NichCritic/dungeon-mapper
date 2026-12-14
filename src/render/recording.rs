@@ -195,7 +195,7 @@ fn command_shape(cmd: &RenderCommand, transform: &ViewTransform) -> egui::Shape 
             let min = transform.world_to_screen(egui::pos2(x, y));
             let max = transform.world_to_screen(egui::pos2(x + w, y + h));
             egui::Shape::rect_filled(
-                egui::Rect::from_min_max(min, max),
+                egui::Rect::from_two_pos(min, max),
                 0.0,
                 color(c),
             )
@@ -205,7 +205,7 @@ fn command_shape(cmd: &RenderCommand, transform: &ViewTransform) -> egui::Shape 
             let min = transform.world_to_screen(egui::pos2(x, y));
             let max = transform.world_to_screen(egui::pos2(x + w, y + h));
             egui::Shape::rect_stroke(
-                egui::Rect::from_min_max(min, max),
+                egui::Rect::from_two_pos(min, max),
                 0.0,
                 egui::Stroke::new(width * transform.zoom, color(c)),
                 egui::StrokeKind::Middle,
@@ -273,12 +273,13 @@ mod tests {
 
     #[test]
     fn cached_replay_matches_direct_after_pan() {
-        // Rects, lines and polygons only: circles differ by design (no atlas discs).
+        // Rects, lines and polygons placed near canvas center so all 4 stay on-screen
+        // under both 0° and 90° rotation (and verify rotated rects actually tessellate).
         let commands = vec![
-            RenderCommand::FillRect { x: 10.0, y: 10.0, w: 64.0, h: 32.0, color: [200, 180, 150, 255] },
-            RenderCommand::Line { x1: 0.0, y1: 0.0, x2: 90.0, y2: 40.0, width: 1.5, color: [0, 0, 0, 255] },
-            RenderCommand::StrokeRect { x: 5.0, y: 50.0, w: 20.0, h: 20.0, width: 2.0, color: [0, 0, 0, 255] },
-            RenderCommand::Polygon { pts: vec![(100.0, 100.0), (140.0, 100.0), (120.0, 130.0)], color: [50, 50, 50, 255] },
+            RenderCommand::FillRect { x: 160.0, y: 120.0, w: 64.0, h: 32.0, color: [200, 180, 150, 255] },
+            RenderCommand::Line { x1: 150.0, y1: 110.0, x2: 240.0, y2: 150.0, width: 1.5, color: [0, 0, 0, 255] },
+            RenderCommand::StrokeRect { x: 155.0, y: 160.0, w: 20.0, h: 20.0, width: 2.0, color: [0, 0, 0, 255] },
+            RenderCommand::Polygon { pts: vec![(200.0, 160.0), (240.0, 160.0), (220.0, 190.0)], color: [50, 50, 50, 255] },
         ];
         let canvas = egui::Rect::from_min_size(egui::pos2(20.0, 30.0), egui::vec2(700.0, 500.0));
         for rotation in [0.0, std::f32::consts::FRAC_PI_2] {
@@ -290,6 +291,7 @@ mod tests {
             for t in [&start, &start, &panned, &panned] {
                 let shifted = frame_vertices(&ctx, |p| cache.paint(p, t, &commands, 1));
                 let direct = frame_vertices(&ctx, |p| replay_commands(p, t, &commands));
+                assert!(direct.len() >= 38, "rotation {rotation}: rotated rects must not be dropped (got {} verts)", direct.len());
                 assert_eq!(shifted.len(), direct.len());
                 for (a, b) in shifted.iter().zip(&direct) {
                     assert!(a.distance(*b) < 0.51, "rotation {rotation}: {a:?} vs {b:?}");

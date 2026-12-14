@@ -37,25 +37,34 @@ pub fn roll_dice(expr: &str) -> DiceResult {
     roll_dice_with_rng(expr, &mut rng)
 }
 
+fn dice_expr_regex() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^(\d+)d(\d+)\s*([+-]\s*\d+)?$").unwrap())
+}
+
+const MAX_DICE_COUNT: u32 = 1000;
+
 /// Roll dice with a provided RNG (for testability).
 fn roll_dice_with_rng(expr: &str, rng: &mut impl Rng) -> DiceResult {
     let expr = expr.trim();
-    let re = Regex::new(r"^(\d+)d(\d+)\s*([+-]\s*\d+)?$").unwrap();
+    let re = dice_expr_regex();
 
     if let Some(caps) = re.captures(expr) {
-        let count: u32 = caps[1].parse().unwrap_or(1);
-        let sides: u32 = caps[2].parse().unwrap_or(6);
+        let count: u32 = caps[1].parse::<u32>().unwrap_or(1).min(MAX_DICE_COUNT);
+        let sides: u32 = caps[2].parse::<u32>().unwrap_or(6);
         let modifier: i32 = caps.get(3)
             .map(|m| m.as_str().replace(' ', "").parse::<i32>().unwrap_or(0))
             .unwrap_or(0);
 
         let mut rolls = Vec::with_capacity(count as usize);
-        for _ in 0..count {
-            rolls.push(rng.gen_range(1..=sides));
+        if sides >= 1 {
+            for _ in 0..count {
+                rolls.push(rng.gen_range(1..=sides));
+            }
         }
 
-        let sum: u32 = rolls.iter().sum();
-        let total = sum as i32 + modifier;
+        let sum: u32 = rolls.iter().fold(0u32, |acc, &r| acc.saturating_add(r));
+        let total = (sum.min(i32::MAX as u32) as i32).saturating_add(modifier);
 
         DiceResult {
             expression: expr.to_string(),
@@ -78,23 +87,25 @@ fn roll_dice_with_rng(expr: &str, rng: &mut impl Rng) -> DiceResult {
 /// Roll dice, doubling the number of dice (for critical hits).
 fn roll_dice_crit(expr: &str, rng: &mut impl Rng) -> DiceResult {
     let expr = expr.trim();
-    let re = Regex::new(r"^(\d+)d(\d+)\s*([+-]\s*\d+)?$").unwrap();
+    let re = dice_expr_regex();
 
     if let Some(caps) = re.captures(expr) {
-        let count: u32 = caps[1].parse().unwrap_or(1);
-        let sides: u32 = caps[2].parse().unwrap_or(6);
+        let count: u32 = caps[1].parse::<u32>().unwrap_or(1).min(MAX_DICE_COUNT);
+        let sides: u32 = caps[2].parse::<u32>().unwrap_or(6);
         let modifier: i32 = caps.get(3)
             .map(|m| m.as_str().replace(' ', "").parse::<i32>().unwrap_or(0))
             .unwrap_or(0);
 
-        let doubled_count = count * 2;
+        let doubled_count = count.saturating_mul(2).min(MAX_DICE_COUNT * 2);
         let mut rolls = Vec::with_capacity(doubled_count as usize);
-        for _ in 0..doubled_count {
-            rolls.push(rng.gen_range(1..=sides));
+        if sides >= 1 {
+            for _ in 0..doubled_count {
+                rolls.push(rng.gen_range(1..=sides));
+            }
         }
 
-        let sum: u32 = rolls.iter().sum();
-        let total = sum as i32 + modifier;
+        let sum: u32 = rolls.iter().fold(0u32, |acc, &r| acc.saturating_add(r));
+        let total = (sum.min(i32::MAX as u32) as i32).saturating_add(modifier);
 
         DiceResult {
             expression: format!("{}d{}{}", doubled_count, sides,

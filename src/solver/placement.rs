@@ -118,6 +118,7 @@ impl<'a> Problem<'a> {
         gap: u32,
         previous: Option<&SpatialLayout>,
     ) -> Self {
+        let ids: Vec<String> = ids.into_iter().filter(|id| graph.room_by_id(id).is_some()).collect();
         let member: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
         let top_of = |id: &str| -> Option<String> {
             let mut cur = id;
@@ -132,7 +133,7 @@ impl<'a> Problem<'a> {
         let index: HashMap<&str, usize> = ids.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
         let size_of = |id: &str| sizes.get(id).copied().or_else(|| graph.room_by_id(id).map(|r| r.grid_size())).unwrap_or((4, 4));
         let sizes_v: Vec<(i32, i32)> = ids.iter().map(|id| { let (w, h) = size_of(id); (w as i32, h as i32) }).collect();
-        let rooms: Vec<&Room> = ids.iter().map(|id| graph.room_by_id(id).unwrap()).collect();
+        let rooms: Vec<&Room> = ids.iter().filter_map(|id| graph.room_by_id(id)).collect();
         let mut links: Vec<Link> = Vec::new();
         for e in &graph.connections {
             let (Some(ta), Some(tb)) = (top_of(&e.source_room_id), top_of(&e.target_room_id)) else { continue };
@@ -159,7 +160,7 @@ impl<'a> Problem<'a> {
                 let (x0, y0, x1, y1) = (rl.x as f32, rl.y as f32, (rl.x + rl.width as i32) as f32, (rl.y + rl.height as i32) as f32);
                 [(Wall::Left, (exit.x - x0).abs()), (Wall::Right, (exit.x - x1).abs()), (Wall::Top, (exit.y - y0).abs()), (Wall::Bottom, (exit.y - y1).abs())]
                     .into_iter()
-                    .min_by(|p, q| p.1.partial_cmp(&q.1).unwrap())
+                    .min_by(|p, q| p.1.total_cmp(&q.1))
                     .filter(|w| w.1 < 0.6)
                     .map(|w| w.0)
             };
@@ -212,6 +213,9 @@ impl<'a> Problem<'a> {
     /// best-connected room.
     fn order(&self) -> Vec<usize> {
         let n = self.ids.len();
+        if n == 0 {
+            return Vec::new();
+        }
         let entrance = self.ids.iter().position(|id| {
             self.graph.room_by_id(id).is_some_and(|r| r.tags.contains(&RoomTag::Entrance))
         }).unwrap_or(0);
@@ -458,7 +462,7 @@ impl Problem<'_> {
                     let r = self.free_spot(st, i, orientations[0]);
                     scored.push((if self.adj[i].iter().any(|&li| st.pos[self.other(li, i)].is_some()) { 500.0 } else { 0.0 }, r));
                 }
-                scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                scored.sort_by(|a, b| a.0.total_cmp(&b.0));
                 for &(c, r) in scored.iter().take(PER_STATE) {
                     let mut s2 = st.clone();
                     s2.pos[i] = Some(r);
@@ -466,7 +470,7 @@ impl Problem<'_> {
                     next.push(s2);
                 }
             }
-            next.sort_by(|a, b| a.score.partial_cmp(&b.score).unwrap());
+            next.sort_by(|a, b| a.score.total_cmp(&b.score));
             // Drop layouts identical to a better one
             let mut kept: Vec<State> = Vec::new();
             for s in next {

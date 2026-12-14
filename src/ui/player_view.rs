@@ -174,6 +174,19 @@ pub fn player_viewport(
             crate::ui::canvas_common::paint_render_pending(ui, &painter, rect, state.render_cache.pending_label().unwrap_or("player view"));
         }
 
+        // Precompute floor room z-order and corridor shapes for fog-of-war gating of live overlays
+        let order = layout.render_order(&dungeon.graph);
+        let shapes = crate::model::geometry::corridor_shapes(layout, &dungeon.graph);
+        let cell_fog_visibility = |gx: i32, gy: i32| -> Visibility {
+            if let Some(rl) = layout.room_at_grid_ordered(&order, gx, gy) {
+                presentation.room_visibility(&rl.room_id).clone()
+            } else if let Some(cid) = crate::model::layout_ops::corridor_at_grid(layout, &shapes, gx, gy) {
+                crate::presentation::fog::corridor_visibility(&cid, presentation, &dungeon.graph)
+            } else {
+                Visibility::Hidden
+            }
+        };
+
         // Light / vision shading (computed by the DM canvas each frame)
         let light_map = if presentation.los_lighting { presentation.light_cache.as_ref() } else { None };
         if presentation.show_light_player {
@@ -183,25 +196,40 @@ pub fn player_viewport(
         }
         if presentation.show_vision_player {
             if let Some(map) = light_map {
-                lighting::render_vision_rings(&painter, &transform, map);
+                lighting::render_vision_rings_filtered(&painter, &transform, map, |center| {
+                    let (gx, gy) = (center.0.floor() as i32, center.1.floor() as i32);
+                    cell_fog_visibility(gx, gy) != Visibility::Hidden
+                });
             }
         }
-        // Cover heatmap, limited to what the party can see
+        // Cover heatmap, limited to fog-revealed cells (and party LOS when lighting is on)
         if presentation.show_cover_player {
             if let Some(c) = presentation.cover_cache.as_ref() {
-                cover_ui::render_heatmap(&painter, &transform, &c.cells, light_map.map(|m| &m.party_visible));
+                let allowed: crate::util::CellSet = c.cells.iter()
+                    .map(|&(cell, _)| cell)
+                    .filter(|&(gx, gy)| {
+                        cell_fog_visibility(gx, gy) != Visibility::Hidden
+                            && light_map.is_none_or(|m| m.party_visible.contains(&(gx, gy)))
+                    })
+                    .collect();
+                cover_ui::render_heatmap(&painter, &transform, &c.cells, Some(&allowed));
             }
         }
 
-        // AoE markers (live overlay on player view, no center crosshairs)
-        crate::presentation::aoe::render_aoe_markers(&painter, &transform, &dungeon.aoe_markers, false);
+        // AoE markers (live overlay on player view: only markers in revealed areas on this floor)
+        let visible_aoes: Vec<_> = dungeon.aoe_markers.iter()
+            .filter(|m| {
+                let (gx, gy) = (m.x.floor() as i32, m.y.floor() as i32);
+                cell_fog_visibility(gx, gy) != Visibility::Hidden
+            })
+            .cloned()
+            .collect();
+        crate::presentation::aoe::render_aoe_markers(&painter, &transform, &visible_aoes, false);
 
         // Tokens: party always; monsters only where players can currently see
-        // (Visible room/corridor) and not stealth-hidden. Badges only, no names.
+        // (Visible room/corridor on any occupied footprint cell) and not stealth-hidden.
         {
             let infos = tokens::resolve_tokens(dungeon, monster_db, presentation.combat_tracker.as_ref());
-            let order = layout.render_order(&dungeon.graph);
-            let shapes = crate::model::geometry::corridor_shapes(layout, &dungeon.graph);
             let mut vis_tokens = Vec::new();
             let mut vis_infos = Vec::new();
             for (tok, info) in dungeon.tokens.iter().zip(&infos) {
@@ -211,21 +239,30 @@ pub fn player_viewport(
                 let visible = match &tok.kind {
                     TokenKind::Player(_) => true,
                     TokenKind::Monster(_) => {
-                        let gx = tok.x.floor() as i32;
-                        let gy = tok.y.floor() as i32;
-                        let fog_ok = if let Some(rl) = layout.room_at_grid_ordered(&order, gx, gy) {
-                            *presentation.room_visibility(&rl.room_id) == Visibility::Visible
-                        } else if let Some(cid) = crate::ui::presentation_view::corridor_at_grid(layout, &shapes, gx, gy) {
-                            crate::presentation::fog::corridor_visibility(&cid, presentation, &dungeon.graph) == Visibility::Visible
-                        } else {
+                        if info.stealth_hidden {
                             false
-                        };
-                        // With light shading on, the party must also be able to see the cell
-                        let seen = match (presentation.show_light_player, light_map) {
-                            (true, Some(map)) => map.party_visible.contains(&(gx, gy)),
-                            _ => true,
-                        };
-                        fog_ok && seen
+                        } else {
+                            let half = (info.size * 0.5).max(0.25);
+                            let x0 = (tok.x - half + 1e-4).floor() as i32;
+                            let x1 = (tok.x + half - 1e-4).floor() as i32;
+                            let y0 = (tok.y - half + 1e-4).floor() as i32;
+                            let y1 = (tok.y + half - 1e-4).floor() as i32;
+                            let mut any_visible = false;
+                            'cells: for gy in y0..=y1 {
+                                for gx in x0..=x1 {
+                                    let fog_ok = cell_fog_visibility(gx, gy) == Visibility::Visible;
+                                    let seen = match (presentation.show_light_player, light_map) {
+                                        (true, Some(map)) => map.party_visible.contains(&(gx, gy)),
+                                        _ => true,
+                                    };
+                                    if fog_ok && seen {
+                                        any_visible = true;
+                                        break 'cells;
+                                    }
+                                }
+                            }
+                            any_visible
+                        }
                     }
                 };
                 if visible {
@@ -346,10 +383,22 @@ pub fn player_viewport(
 fn build_initiative_display(
     tracker: &crate::presentation::combat_tracker::CombatTracker,
 ) -> Vec<(String, bool)> {
-    let order = &tracker.initiative_order;
-    if order.is_empty() { return Vec::new(); }
+    // Filter out dead and stealth-hidden monsters so players aren't leaked hidden combatants
+    let visible_indices: Vec<usize> = tracker.initiative_order.iter().enumerate()
+        .filter(|(_, id)| match id {
+            CombatantId::Player(_) => true,
+            CombatantId::Monster(mid) => tracker.instances.get(mid).is_some_and(|m| !m.is_dead && !m.hidden),
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if visible_indices.is_empty() {
+        return Vec::new();
+    }
 
-    let current = tracker.current_turn.min(order.len() - 1);
+    let raw_current = tracker.current_turn.min(tracker.initiative_order.len().saturating_sub(1));
+    // Pick the current visible entry (or the next visible one wrapping around)
+    let current_pos = visible_indices.iter().position(|&i| i >= raw_current).unwrap_or(0);
+    let order: Vec<&CombatantId> = visible_indices.iter().map(|&i| &tracker.initiative_order[i]).collect();
 
     let name_of = |id: &CombatantId| -> Option<String> {
         match id {
@@ -361,12 +410,15 @@ fn build_initiative_display(
         matches!(id, CombatantId::Player(_))
     };
 
-    // Find next player after a given index (wrapping)
-    let next_player_after = |start: usize| -> Option<String> {
+    // Find next distinct player after `start` (wrapping), avoiding duplicating `exclude_idx`
+    let next_player_after = |start: usize, exclude_idx: Option<usize>| -> Option<String> {
         for offset in 1..order.len() {
             let idx = (start + offset) % order.len();
-            if is_player(&order[idx]) {
-                return name_of(&order[idx]);
+            if Some(idx) == exclude_idx {
+                continue;
+            }
+            if is_player(order[idx]) {
+                return name_of(order[idx]);
             }
         }
         None
@@ -374,28 +426,27 @@ fn build_initiative_display(
 
     let mut lines = Vec::new();
 
-    if is_player(&order[current]) {
+    if is_player(order[current_pos]) {
         // Current is a player
-        let current_name = name_of(&order[current]).unwrap_or_else(|| "?".into());
+        let current_name = name_of(order[current_pos]).unwrap_or_else(|| "?".into());
         lines.push((format!("> {}", current_name), true));
 
-        // Check what's next
-        let next_idx = (current + 1) % order.len();
-        if is_player(&order[next_idx]) {
-            // Next is also a player
-            let next_name = name_of(&order[next_idx]).unwrap_or_else(|| "?".into());
-            lines.push((format!("  {}", next_name), false));
-        } else {
-            // Next is monster(s) — show "Monsters" then the next player
-            lines.push(("  Monsters".into(), false));
-            if let Some(next_pc) = next_player_after(next_idx) {
-                lines.push((format!("  {}", next_pc), false));
+        if order.len() > 1 {
+            let next_idx = (current_pos + 1) % order.len();
+            if is_player(order[next_idx]) {
+                let next_name = name_of(order[next_idx]).unwrap_or_else(|| "?".into());
+                lines.push((format!("  {}", next_name), false));
+            } else {
+                lines.push(("  Monsters".into(), false));
+                if let Some(next_pc) = next_player_after(next_idx, Some(current_pos)) {
+                    lines.push((format!("  {}", next_pc), false));
+                }
             }
         }
     } else {
         // Current is a monster
         lines.push(("> Monsters".into(), true));
-        if let Some(next_pc) = next_player_after(current) {
+        if let Some(next_pc) = next_player_after(current_pos, None) {
             lines.push((format!("  {}", next_pc), false));
         }
     }

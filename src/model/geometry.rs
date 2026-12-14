@@ -163,7 +163,7 @@ pub fn corridor_shape(corridor: &CorridorSegment, layout: &SpatialLayout, graph:
     let nearest_room = |p: Pt| -> Option<&RoomLayout> {
         end_rooms.iter().copied().min_by(|a, b| {
             let d = |rl: &RoomLayout| { let c = rl.center(); (c.0 - p.0).powi(2) + (c.1 - p.1).powi(2) };
-            d(a).partial_cmp(&d(b)).unwrap()
+            d(a).total_cmp(&d(b))
         })
     };
 
@@ -288,7 +288,7 @@ pub fn attach_point(rl: &RoomLayout, p: Pt) -> Attach {
         (cy, (0.0, -1.0), (1.0, 0.0)),
         (h - cy, (0.0, 1.0), (1.0, 0.0)),
     ];
-    let &(_, n, t) = edges.iter().min_by(|a, b| a.0.partial_cmp(&b.0).unwrap()).unwrap();
+    let &(_, n, t) = edges.iter().min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
     let local = match n {
         (x, _) if x < 0.0 => (0.0, cy),
         (x, _) if x > 0.0 => (w, cy),

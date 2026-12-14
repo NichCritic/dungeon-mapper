@@ -148,20 +148,40 @@ pub fn check_for_update() -> Option<mpsc::Receiver<UpdateStatus>> {
 }
 
 fn download_and_apply_blocking(download_url: &str, sig_url: &str) -> Result<(), String> {
+    use std::io::Read;
     let client = reqwest::blocking::Client::builder()
         .user_agent("dungeon-mapper-updater")
         .timeout(std::time::Duration::from_secs(120))
         .build()
         .map_err(|e| e.to_string())?;
 
-    // Download binary
-    let bin_bytes = client.get(download_url).send()
-        .and_then(|r| r.bytes())
+    // Download binary (check HTTP status and enforce a safe size cap)
+    const MAX_UPDATE_BYTES: u64 = 128 * 1024 * 1024;
+    let mut bin_resp = client.get(download_url).send()
         .map_err(|e| format!("Download failed: {}", e))?;
+    if !bin_resp.status().is_success() {
+        return Err(format!("Download failed: HTTP {}", bin_resp.status()));
+    }
+    if bin_resp.content_length().is_some_and(|len| len > MAX_UPDATE_BYTES) {
+        return Err("Update binary exceeds maximum allowed size".to_string());
+    }
+    let mut bin_bytes = Vec::new();
+    std::io::Read::take(&mut bin_resp, MAX_UPDATE_BYTES + 1)
+        .read_to_end(&mut bin_bytes)
+        .map_err(|e| format!("Download failed: {}", e))?;
+    if bin_bytes.len() as u64 > MAX_UPDATE_BYTES {
+        return Err("Update binary exceeds maximum allowed size".to_string());
+    }
 
     // Download signature
-    let sig_bytes = client.get(sig_url).send()
-        .and_then(|r| r.bytes())
+    let mut sig_resp = client.get(sig_url).send()
+        .map_err(|e| format!("Signature download failed: {}", e))?;
+    if !sig_resp.status().is_success() {
+        return Err(format!("Signature download failed: HTTP {}", sig_resp.status()));
+    }
+    let mut sig_bytes = Vec::new();
+    std::io::Read::take(&mut sig_resp, 1024)
+        .read_to_end(&mut sig_bytes)
         .map_err(|e| format!("Signature download failed: {}", e))?;
 
     // Parse public key
@@ -172,32 +192,44 @@ fn download_and_apply_blocking(download_url: &str, sig_url: &str) -> Result<(), 
 
     // Parse signature
     let signature = Signature::from_bytes(
-        sig_bytes.as_ref().try_into().map_err(|_| "Signature must be 64 bytes")?
+        sig_bytes.as_slice().try_into().map_err(|_| "Signature must be 64 bytes")?
     );
 
     // Verify
     verifying_key.verify(&bin_bytes, &signature)
         .map_err(|_| "Signature verification failed. The update was NOT applied.".to_string())?;
 
-    // Write to temp file, then self-replace
-    let temp_dir = std::env::temp_dir();
-    let temp_path = temp_dir.join(format!("dungeon-mapper-update-{}", std::process::id()));
-    std::fs::write(&temp_path, &bin_bytes)
-        .map_err(|e| format!("Failed to write temp file: {}", e))?;
-
-    // Set executable permission on Unix
-    #[cfg(unix)]
+    // Write to a uniquely named, non-clobbering temp file next to the current executable
+    // (avoiding predictable paths in world-writable /tmp).
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(std::env::temp_dir);
+    let temp_path = exe_dir.join(format!(".dungeon-mapper-update-{}.tmp", uuid::Uuid::new_v4()));
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("Failed to set permissions: {}", e))?;
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o755);
+        }
+        let mut f = opts.open(&temp_path)
+            .map_err(|e| format!("Failed to create temp file: {}", e))?;
+        f.write_all(&bin_bytes)
+            .map_err(|e| { let _ = std::fs::remove_file(&temp_path); format!("Failed to write temp file: {}", e) })?;
+        f.sync_all()
+            .map_err(|e| { let _ = std::fs::remove_file(&temp_path); format!("Failed to sync temp file: {}", e) })?;
     }
 
-    self_replace::self_replace(&temp_path)
-        .map_err(|e| format!("Failed to replace binary: {}", e))?;
+    let replace_res = self_replace::self_replace(&temp_path)
+        .map_err(|e| format!("Failed to replace binary: {}", e));
 
     // Clean up temp file
     let _ = std::fs::remove_file(&temp_path);
+
+    replace_res?;
 
     Ok(())
 }

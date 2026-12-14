@@ -1,4 +1,5 @@
 pub mod aoe;
+pub mod autobattle;
 pub mod awareness;
 pub mod combat_log;
 pub mod combat_sim;
@@ -287,6 +288,14 @@ impl PresentationState {
         }
     }
 
+    /// Put encounters this state hasn't seen yet in their home rooms, leaving the
+    /// others where they've got to.
+    pub fn place_new_encounters(&mut self, dungeon: &Dungeon) {
+        for enc in &dungeon.encounters {
+            self.encounter_positions.entry(enc.id.clone()).or_insert_with(|| enc.home_room_id.clone());
+        }
+    }
+
     /// Get encounter IDs currently in a given room.
     pub fn encounter_ids_in_room(&self, room_id: &str) -> Vec<String> {
         self.encounter_positions.iter()
@@ -436,6 +445,24 @@ mod tests {
         // Remove from positions to trigger fallback
         state.encounter_positions.remove(&enc.id);
         assert_eq!(state.encounter_room(enc), enc.home_room_id);
+    }
+
+    #[test]
+    fn place_new_encounters_keeps_moved_ones() {
+        let mut dungeon = make_dungeon_with_encounters();
+        let mut state = PresentationState::new_from_dungeon(&dungeon);
+        let room_b_id = dungeon.graph.rooms[1].id.clone();
+        let moved = dungeon.encounters[0].id.clone();
+        state.encounter_positions.insert(moved.clone(), room_b_id.clone());
+
+        // A fight brought over while the map's state was parked
+        let mut added = dungeon.encounters[0].clone();
+        added.id = "brought-over".into();
+        dungeon.encounters.push(added.clone());
+        state.place_new_encounters(&dungeon);
+
+        assert_eq!(state.encounter_positions[&moved], room_b_id);
+        assert_eq!(state.encounter_positions[&added.id], added.home_room_id);
     }
 
     #[test]

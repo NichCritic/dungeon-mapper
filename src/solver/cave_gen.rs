@@ -21,6 +21,13 @@ pub fn generate_cave(
         return Vec::new();
     }
 
+    // Only keep exits strictly inside the cave grid
+    let valid_exits: Vec<(u32, u32)> = exits.iter()
+        .copied()
+        .filter(|&(ex, ey)| (ex as usize) < w && (ey as usize) < h)
+        .collect();
+    let exits = valid_exits.as_slice();
+
     let mut cells = match algorithm {
         CaveAlgorithm::CellularAutomata => {
             cellular_automata(w, h, seed, density, smoothing_iterations, exits)
@@ -33,9 +40,7 @@ pub fn generate_cave(
     // Force exit cells to floor
     for &(ex, ey) in exits {
         let idx = ey as usize * w + ex as usize;
-        if idx < cells.len() {
-            cells[idx] = true;
-        }
+        cells[idx] = true;
     }
 
     // Ensure all exit cells are connected
@@ -113,7 +118,7 @@ fn drunkards_walk(
 ) -> Vec<bool> {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut cells = vec![false; w * h];
-    let total_budget = ((w * h) as f32 * density) as usize;
+    let total_budget = ((w * h) as f32 * density.clamp(0.0, 1.0)) as usize;
 
     if exits.is_empty() {
         // No exits — start from center
@@ -192,6 +197,9 @@ fn ensure_connectivity(cells: &mut Vec<bool>, w: usize, h: usize, exits: &[(u32,
     for (ei, &(ex, ey)) in exits.iter().enumerate() {
         let ex = ex as usize;
         let ey = ey as usize;
+        if ex >= w || ey >= h {
+            continue;
+        }
         if visited[ey * w + ex] {
             // Already part of a component
             for (ci, comp) in components.iter().enumerate() {
@@ -352,12 +360,15 @@ pub fn compute_exit_cells(
             corridor.waypoints.last().unwrap()
         };
 
+        if rl.width == 0 || rl.height == 0 {
+            continue;
+        }
         // Convert global grid coords to local room coords
         let lx = wp.x - rl.x;
         let ly = wp.y - rl.y;
         // Clamp to room bounds
-        let lx = lx.max(0).min(rl.width as i32 - 1) as u32;
-        let ly = ly.max(0).min(rl.height as i32 - 1) as u32;
+        let lx = lx.clamp(0, rl.width as i32 - 1) as u32;
+        let ly = ly.clamp(0, rl.height as i32 - 1) as u32;
         exits.push((lx, ly));
     }
 

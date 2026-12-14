@@ -49,7 +49,7 @@ pub fn definitions() -> Vec<Value> {
             "At the table: move the party (exploring its hex, observing round it), and set what the players know of hexes: \
              hidden, observed (seen from afar, shaded lighter) or explored (the party has been there). Applied in order: hide_all, reveal_all, party, observe_from, observe, explore, hide.",
             json!({
-                "party": { "description": "[q, r], or null to take the party off the map", "oneOf": [coord.clone(), { "type": "null" }] },
+                "party": { "description": "[q, r], or null to take the party off the map", "anyOf": [coord.clone(), { "type": "null" }] },
                 "observe_from": { "type": "object", "description": "Observe every hex within radius of this one, as from a watch tower; explored hexes stay explored",
                     "properties": { "hex": coord.clone(), "radius": { "type": "integer", "minimum": 0, "maximum": 10 } }, "required": ["hex", "radius"] },
                 "observe": { "type": "array", "items": coord.clone(), "description": "Mark observed (an explored hex goes back to observed)" },
@@ -139,11 +139,7 @@ pub(super) fn resolve_hex<'a>(d: &'a Dungeon, name: &str) -> Result<&'a Hex, Str
 
 /// The id of another map of the campaign, by name.
 fn other_map_id(ctx: &ToolCtx, name: &str) -> Result<String, String> {
-    let active = ctx.campaign.active_map;
-    ctx.campaign.maps.iter().enumerate()
-        .find(|(i, m)| *i != active && m.name.eq_ignore_ascii_case(name.trim()))
-        .map(|(_, m)| m.id.clone())
-        .ok_or_else(|| format!("No other map called '{}'. get_overview lists the maps.", name))
+    super::tools::resolve_other_map(ctx.campaign, name)
 }
 
 fn map_name(ctx: &ToolCtx, id: &str) -> String {
@@ -270,6 +266,9 @@ fn path_hexes(map: &HexMap, args: &Value, kind: HexPathKind) -> Result<HexPath, 
     let points = parse_coords(args, "hexes")?;
     if points.len() < 2 {
         return Err("A path needs at least two hexes".into());
+    }
+    if let Some(off) = points.iter().find(|c| map.hex(**c).is_none()) {
+        return Err(format!("Hex [{}, {}] isn't on the map", off.q, off.r));
     }
     let path = HexPath::through(kind, &points);
     if let Some(off) = path.hexes.iter().find(|c| map.hex(**c).is_none()) {

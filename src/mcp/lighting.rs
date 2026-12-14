@@ -70,15 +70,7 @@ pub fn run(ctx: &mut ToolCtx, tool: &str, args: &Value) -> Option<Result<Value, 
     })
 }
 
-fn color_arg(v: &Value) -> Result<[u8; 3], String> {
-    match v.as_array() {
-        Some(c) if c.len() == 3 => {
-            let ch = |i: usize| c[i].as_u64().map(|n| n.min(255) as u8).ok_or("color must be [r,g,b]");
-            Ok([ch(0)?, ch(1)?, ch(2)?])
-        }
-        _ => Err("color must be [r,g,b]".into()),
-    }
-}
+use super::tools::parse_color as color_arg;
 
 fn lighting_json(l: &DecorLighting) -> Value {
     json!({

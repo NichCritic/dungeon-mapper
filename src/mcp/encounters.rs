@@ -3,7 +3,8 @@
 
 use serde_json::{json, Value};
 
-use super::tools::{label_of, opt_bool, opt_f32, opt_str, req_str, resolve_room, tool, ToolCtx};
+use super::args::resolve_encounter_home;
+use super::tools::{label_of, opt_bool, opt_f32, opt_str, req_str, tool, ToolCtx};
 use crate::model::monster::{
     alignment_display, cr_to_numeric, damage_list_display, entry_to_text, size_label, strip_5e_markup, Feature,
 };
@@ -18,7 +19,7 @@ const SEARCH_LIMIT: usize = 50;
 pub fn definitions() -> Vec<Value> {
     let room = json!({ "type": "string", "description": "Room id, or its label (case-insensitive). On a hex map: a hex (its label, or q,r) for an encounter that's always there, or \"random\" for the map's random encounter table" });
     let encounter = json!({ "type": "string", "description": "Encounter id, or its name (case-insensitive)" });
-    let cr = json!({ "description": "Challenge rating, e.g. 2 or \"1/4\"", "oneOf": [{ "type": "number" }, { "type": "string" }] });
+    let cr = json!({ "description": "Challenge rating, e.g. 2 or \"1/4\"", "anyOf": [{ "type": "number" }, { "type": "string" }] });
     let monsters = json!({
         "type": "array",
         "description": "Replaces the encounter's monsters. Names as in search_monsters; source picks one edition when a name is in several books (2024 books are preferred otherwise).",
@@ -474,7 +475,7 @@ fn apply_encounter_fields(ctx: &ToolCtx, e: &mut Encounter, args: &Value) -> Res
         e.name = name.to_string();
     }
     if let Some(r) = opt_str(args, "room") {
-        e.home_room_id = resolve_room(ctx.dungeon, r)?;
+        e.home_room_id = resolve_encounter_home(ctx.dungeon, r)?;
     }
     if let Some(list) = args.get("monsters").filter(|v| !v.is_null()) {
         e.monsters = parse_monsters(ctx, list)?;
@@ -510,7 +511,7 @@ fn prune_tokens(ctx: &mut ToolCtx) {
 }
 
 fn create_encounter(ctx: &mut ToolCtx, args: &Value) -> Result<Value, String> {
-    let room = resolve_room(ctx.dungeon, req_str(args, "room")?)?;
+    let room = resolve_encounter_home(ctx.dungeon, req_str(args, "room")?)?;
     let name = req_str(args, "name")?.trim();
     if name.is_empty() {
         return Err("An encounter needs a name".into());

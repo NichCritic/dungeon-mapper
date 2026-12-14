@@ -94,7 +94,14 @@ pub fn render_map(
         render_ground_grid(renderer, ghosts.map_or(layout, |(full, _)| full));
     }
     if let Some((full_layout, floor)) = ghosts {
-        render_floor_ghosts(renderer, graph, full_layout, floor, |room_id| audience.room(room_id) != Visibility::Hidden);
+        render_floor_ghosts(
+            renderer,
+            graph,
+            full_layout,
+            floor,
+            |room_id| audience.room(room_id) != Visibility::Hidden,
+            |conn_id| audience.corridor(conn_id, graph) != Visibility::Hidden,
+        );
     }
 
     // Rooms in z-order so containers render before children
@@ -112,9 +119,10 @@ pub fn render_map(
             .unwrap_or(0)
     });
 
-    // Collect baked marching squares contour segments from cave rooms (used by shading)
-    let mut contour_segments: Vec<(f32, f32, f32, f32)> = graph.rooms.iter()
-        .filter(|r| audience.room(&r.id) != Visibility::Hidden)
+    // Collect baked marching squares contour segments from cave rooms on this floor (used by shading)
+    let mut contour_segments: Vec<(f32, f32, f32, f32)> = layout.rooms.iter()
+        .filter(|rl| audience.room(&rl.room_id) != Visibility::Hidden)
+        .filter_map(|rl| graph.room_by_id(&rl.room_id))
         .filter_map(|r| r.cave_data.as_ref())
         .flat_map(|c| c.contour_segments.iter().copied())
         .collect();
@@ -281,6 +289,7 @@ fn render_floor_ghosts(
     layout: &SpatialLayout,
     floor: i32,
     show_room: impl Fn(&str) -> bool,
+    show_corridor: impl Fn(&str) -> bool,
 ) {
     const GHOST: [u8; 4] = [50, 50, 60, 45];
     let g = GRID_PX;
@@ -297,7 +306,11 @@ fn render_floor_ghosts(
     }
     for c in &layout.corridors {
         let Some(edge) = graph.connection_by_id(&c.connection_id) else { continue };
-        if graph.edge_floor_relation(edge, floor) != FloorRel::Below || !(below(&edge.source_room_id) || below(&edge.target_room_id)) {
+        if edge.connection.connection_type == ConnectionType::Secret
+            || graph.edge_floor_relation(edge, floor) != FloorRel::Below
+            || !show_corridor(&c.connection_id)
+            || !(below(&edge.source_room_id) || below(&edge.target_room_id))
+        {
             continue;
         }
         for (x0, y0, x1, y1) in c.run_boxes() {
@@ -1028,26 +1041,30 @@ pub fn render_room_walls(
                     return;
                 }
 
-                // Sort gaps and draw wall segments between them
-                gaps.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                // Sort gaps and draw wall segments between them (clamped and monotonic so overlapping openings never redraw walls)
+                gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
                 if is_horizontal {
                     let mut cur_x = x1;
-                    for (gap_start, gap_end) in &gaps {
-                        if *gap_start > cur_x {
-                            wall(renderer, cur_x, y1, *gap_start, y2);
+                    for &(gap_start, gap_end) in &gaps {
+                        let gs = gap_start.clamp(x1, x2);
+                        let ge = gap_end.clamp(x1, x2);
+                        if gs > cur_x {
+                            wall(renderer, cur_x, y1, gs, y2);
                         }
-                        cur_x = *gap_end;
+                        cur_x = cur_x.max(ge);
                     }
                     if cur_x < x2 {
                         wall(renderer, cur_x, y1, x2, y2);
                     }
                 } else {
                     let mut cur_y = y1;
-                    for (gap_start, gap_end) in &gaps {
-                        if *gap_start > cur_y {
-                            wall(renderer, x1, cur_y, x2, *gap_start);
+                    for &(gap_start, gap_end) in &gaps {
+                        let gs = gap_start.clamp(y1, y2);
+                        let ge = gap_end.clamp(y1, y2);
+                        if gs > cur_y {
+                            wall(renderer, x1, cur_y, x2, gs);
                         }
-                        cur_y = *gap_end;
+                        cur_y = cur_y.max(ge);
                     }
                     if cur_y < y2 {
                         wall(renderer, x1, cur_y, x2, y2);

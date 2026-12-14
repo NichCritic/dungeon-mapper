@@ -651,9 +651,9 @@ pub fn damage_list_display(entries: &[serde_json::Value]) -> String {
 }
 
 impl Monster {
-    /// Ability score modifier.
+    /// Ability score modifier (D&D 5e floor((score - 10) / 2)).
     pub fn modifier(score: u8) -> i8 {
-        (score as i8 - 10) / 2
+        (score as i16 - 10).div_euclid(2) as i8
     }
 
     /// Format modifier with sign.
@@ -1275,9 +1275,12 @@ mod tests {
     #[test]
     fn test_modifier() {
         assert_eq!(Monster::modifier(10), 0);
+        assert_eq!(Monster::modifier(11), 0);
+        assert_eq!(Monster::modifier(9), -1);
         assert_eq!(Monster::modifier(8), -1);
+        assert_eq!(Monster::modifier(7), -2);
         assert_eq!(Monster::modifier(12), 1);
-        assert_eq!(Monster::modifier(1), -4);
+        assert_eq!(Monster::modifier(1), -5);
         assert_eq!(Monster::modifier(20), 5);
         assert_eq!(Monster::modifier(30), 10);
     }

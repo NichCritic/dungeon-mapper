@@ -1,4 +1,4 @@
-use crate::model::DungeonGraph;
+use crate::model::{ConnectionType, DungeonGraph};
 use super::{PresentationState, Visibility, VisibilityProvider};
 
 /// Derive corridor visibility from endpoint rooms and door state.
@@ -58,6 +58,9 @@ pub fn reveal_room_and_adjacent(
     reveal_room(room_id, presentation);
 
     for edge in &graph.connections {
+        if edge.connection.connection_type == ConnectionType::Secret {
+            continue;
+        }
         let neighbor_id = if edge.source_room_id == room_id {
             Some(&edge.target_room_id)
         } else if edge.target_room_id == room_id {
@@ -90,9 +93,12 @@ pub fn toggle_door(connection_id: &str, presentation: &mut PresentationState) {
     }
 }
 
-/// Open all doors connected to a room.
+/// Open all non-secret doors connected to a room.
 pub fn open_room_doors(room_id: &str, presentation: &mut PresentationState, graph: &DungeonGraph) {
     for edge in &graph.connections {
+        if edge.connection.connection_type == ConnectionType::Secret {
+            continue;
+        }
         if edge.source_room_id == room_id || edge.target_room_id == room_id {
             open_door(&edge.connection.id, presentation);
         }

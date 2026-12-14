@@ -339,8 +339,9 @@ pub fn estimate_dice_avg_pub(expr: &str) -> f32 {
 }
 
 fn estimate_dice_avg(expr: &str) -> f32 {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let expr = expr.trim();
-    let re = regex::Regex::new(r"^(\d+)d(\d+)\s*([+-]\s*\d+)?$").unwrap();
+    let re = RE.get_or_init(|| regex::Regex::new(r"^(\d+)d(\d+)\s*([+-]\s*\d+)?$").unwrap());
     if let Some(caps) = re.captures(expr) {
         let count: f32 = caps[1].parse().unwrap_or(1.0);
         let sides: f32 = caps[2].parse().unwrap_or(6.0);

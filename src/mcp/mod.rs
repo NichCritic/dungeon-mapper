@@ -1,16 +1,18 @@
-//! The Claude link: an MCP server inside the app, so Claude Code can read and edit
+//! The MCP server inside the app, so any MCP-compatible AI agent can read and edit
 //! the open map while the DM watches.
 //!
 //! The server thread speaks MCP's Streamable HTTP transport on 127.0.0.1 behind a
 //! bearer token. It never touches the map itself: each tool call is handed to the UI
-//! thread as a [`McpCall`] and answered from there, so Claude's edits land on screen
+//! thread as a [`McpCall`] and answered from there, so the agent's edits land on screen
 //! the frame they're made and the undo history picks them up like any other edit.
 
+mod args;
 mod encounters;
 mod hex;
 mod http;
 mod layout;
 mod lighting;
+mod render;
 pub mod tools;
 
 use std::net::TcpListener;
@@ -27,6 +29,8 @@ pub struct McpCall {
     pub tool: String,
     pub args: serde_json::Value,
     pub reply: mpsc::Sender<ToolOutput>,
+    /// Set by the HTTP thread if it timed out waiting; UI thread skips cancelled calls.
+    pub cancelled: Arc<AtomicBool>,
 }
 
 /// A tool's answer: MCP content blocks, and whether the call failed.
@@ -61,7 +65,7 @@ impl ToolOutput {
     }
 }
 
-/// Saved between runs, so `claude mcp add` only has to be done once.
+/// Saved between runs, so an agent only has to be configured once.
 #[derive(Clone, Serialize, Deserialize)]
 struct LinkConfig {
     enabled: bool,
@@ -76,6 +80,12 @@ impl Default for LinkConfig {
 }
 
 fn config_path() -> std::path::PathBuf {
+    crate::io::cloud_sync::config_dir().join("mcp_link.json")
+}
+
+/// Legacy config filename from earlier versions, read as a fallback so existing
+/// tokens and ports keep working without reconfiguring agents.
+fn legacy_config_path() -> std::path::PathBuf {
     crate::io::cloud_sync::config_dir().join("claude_link.json")
 }
 
@@ -84,6 +94,7 @@ fn config_path() -> std::path::PathBuf {
 pub struct LinkStats {
     pub calls: AtomicU64,
     pub last_tool: Mutex<Option<String>>,
+    pub last_client: Mutex<Option<String>>,
 }
 
 struct Running {
@@ -101,14 +112,14 @@ impl Drop for Running {
     }
 }
 
-/// The app's end of the link: settings, the server while it runs, and its status.
-pub struct ClaudeLink {
+/// The app's end of the MCP server: settings, the server while it runs, and its status.
+pub struct McpLink {
     config: LinkConfig,
     running: Option<Running>,
     /// Why the server couldn't start (e.g. port taken); cleared when settings change.
     pub error: Option<String>,
     pub stats: Arc<LinkStats>,
-    /// What Claude has changed this session, newest last.
+    /// What agents have changed this session, newest last.
     pub activity: Vec<(std::time::Instant, String)>,
 }
 
@@ -121,18 +132,23 @@ pub fn ago(d: std::time::Duration) -> String {
     }
 }
 
-impl ClaudeLink {
+impl McpLink {
     pub fn load() -> Self {
         let config = std::fs::read_to_string(config_path())
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
+            .or_else(|| {
+                std::fs::read_to_string(legacy_config_path())
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+            })
             .unwrap_or_default();
         Self { config, running: None, error: None, stats: Arc::default(), activity: Vec::new() }
     }
 
     fn save(&self) {
         if let Ok(json) = serde_json::to_string_pretty(&self.config) {
-            let _ = std::fs::write(config_path(), json);
+            let _ = crate::io::save_load::atomic_write_private_file(&config_path(), json.as_bytes());
         }
     }
 
@@ -166,12 +182,30 @@ impl ClaudeLink {
         }
     }
 
-    /// The command that registers this app with Claude Code (once per machine).
-    pub fn setup_command(&self) -> String {
-        format!(
-            "claude mcp add --transport http --scope user dungeon-mapper http://127.0.0.1:{}/mcp --header \"Authorization: Bearer {}\"",
-            self.config.port, self.config.token
-        )
+    /// The Streamable HTTP MCP endpoint URL.
+    pub fn endpoint_url(&self) -> String {
+        format!("http://127.0.0.1:{}/mcp", self.config.port)
+    }
+
+    /// The bearer token required in the `Authorization` header.
+    pub fn token(&self) -> &str {
+        &self.config.token
+    }
+
+    /// A standard `mcpServers` JSON snippet that works with MCP-compatible agents.
+    pub fn mcp_config_json(&self) -> String {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "mcpServers": {
+                "dungeon-mapper": {
+                    "type": "http",
+                    "url": self.endpoint_url(),
+                    "headers": {
+                        "Authorization": format!("Bearer {}", self.config.token)
+                    }
+                }
+            }
+        }))
+        .unwrap_or_default()
     }
 
     /// Start the server if it's switched on and not yet running. Needs the egui context
@@ -196,7 +230,7 @@ impl ClaudeLink {
             ctx: ctx.clone(),
             stats: self.stats.clone(),
         };
-        match std::thread::Builder::new().name("claude-link".into()).spawn(move || server.run(listener)) {
+        match std::thread::Builder::new().name("mcp-link".into()).spawn(move || server.run(listener)) {
             Ok(thread) => self.running = Some(Running { shutdown, thread: Some(thread), calls: rx }),
             Err(e) => self.error = Some(format!("Couldn't start the server thread: {}", e)),
         }

@@ -524,8 +524,9 @@ impl<'a> WallDistance<'a> {
         let gx = (wx / GRID_PX).floor() as i32;
         let gy = (wy / GRID_PX).floor() as i32;
         let mut min_dist_sq = f32::MAX;
-        for dy in -2..=2 {
-            for dx in -2..=2 {
+        let r = self.reach.max(2);
+        for dy in -r..=r {
+            for dx in -r..=r {
                 let cx = gx + dx;
                 let cy = gy + dy;
                 if !self.boundary_cells.contains(cx, cy) { continue; }
@@ -671,17 +672,11 @@ mod tests {
 
     /// Wall distance by checking every contour segment: what `WallDistance` replaced.
     fn scan_wall_distance(wx: f32, wy: f32, boundary: &CellSet, segments: &[(f32, f32, f32, f32)]) -> f32 {
-        let gx = (wx / GRID_PX).floor() as i32;
-        let gy = (wy / GRID_PX).floor() as i32;
         let mut min_dist_sq = f32::MAX;
-        for dy in -2..=2 {
-            for dx in -2..=2 {
-                let (cx, cy) = (gx + dx, gy + dy);
-                if !boundary.contains(&(cx, cy)) { continue; }
-                let (x1, y1) = (cx as f32 * GRID_PX, cy as f32 * GRID_PX);
-                let (nx, ny) = (wx.clamp(x1, x1 + GRID_PX), wy.clamp(y1, y1 + GRID_PX));
-                min_dist_sq = min_dist_sq.min((wx - nx).powi(2) + (wy - ny).powi(2));
-            }
+        for &(cx, cy) in boundary {
+            let (x1, y1) = (cx as f32 * GRID_PX, cy as f32 * GRID_PX);
+            let (nx, ny) = (wx.clamp(x1, x1 + GRID_PX), wy.clamp(y1, y1 + GRID_PX));
+            min_dist_sq = min_dist_sq.min((wx - nx).powi(2) + (wy - ny).powi(2));
         }
         for &(x1, y1, x2, y2) in segments {
             min_dist_sq = min_dist_sq.min(point_to_segment_dist_sq(wx, wy, x1, y1, x2, y2));

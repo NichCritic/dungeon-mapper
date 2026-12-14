@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 
 use crate::data::MonsterDatabase;
-use crate::model::combat_stats::{CombatStatsCache, ParsedAttack, parse_combat_stats};
-use crate::model::monster::{CustomMonster, MonsterRef};
+use crate::model::combat_stats::{CombatStatsCache, ParsedAttack};
+use crate::model::monster::{CustomMonster, Monster, MonsterRef};
 use crate::model::party::PlayerCharacter;
 use crate::model::Encounter;
 
@@ -124,16 +124,13 @@ impl CombatTracker {
                 let monster = resolve_monster(&em.monster_ref, monster_db, custom_monsters);
                 let Some(monster) = monster else { continue };
 
-                let stats = parse_combat_stats(monster);
-                let dex_mod = (monster.dex_score as i8 - 10) / 2;
-
-                // Cache it while we're at it
-                match &em.monster_ref {
-                    MonsterRef::Base { .. } => { cache.get_or_parse(monster); }
+                let stats = match &em.monster_ref {
+                    MonsterRef::Base { .. } => cache.get_or_parse(monster).clone(),
                     MonsterRef::Custom { id } | MonsterRef::Merged { id } => {
-                        cache.get_or_parse_custom(id, monster);
+                        cache.get_or_parse_custom(id, monster).clone()
                     }
-                }
+                };
+                let dex_mod = Monster::modifier(monster.dex_score);
 
                 let attacks = stats.attacks.clone();
                 let multiattack_text = stats.multiattack_text.clone();
@@ -234,15 +231,13 @@ impl CombatTracker {
             let monster = resolve_monster(&em.monster_ref, monster_db, custom_monsters);
             let Some(monster) = monster else { continue };
 
-            let stats = parse_combat_stats(monster);
-            let dex_mod = (monster.dex_score as i8 - 10) / 2;
-
-            match &em.monster_ref {
-                MonsterRef::Base { .. } => { cache.get_or_parse(monster); }
+            let stats = match &em.monster_ref {
+                MonsterRef::Base { .. } => cache.get_or_parse(monster).clone(),
                 MonsterRef::Custom { id } | MonsterRef::Merged { id } => {
-                    cache.get_or_parse_custom(id, monster);
+                    cache.get_or_parse_custom(id, monster).clone()
                 }
-            }
+            };
+            let dex_mod = Monster::modifier(monster.dex_score);
 
             for i in missing {
                 let id = MonsterInstanceId {
@@ -363,6 +358,9 @@ impl CombatTracker {
 
     /// Apply damage to any combatant. Temp HP absorbs first.
     pub fn apply_damage_to(&mut self, id: &CombatantId, damage: i32) {
+        if damage <= 0 {
+            return;
+        }
         match id {
             CombatantId::Monster(mid) => {
                 if let Some(inst) = self.instances.get_mut(mid) {
@@ -402,6 +400,9 @@ impl CombatTracker {
 
     /// Heal any combatant.
     pub fn heal_combatant(&mut self, id: &CombatantId, amount: i32) {
+        if amount <= 0 {
+            return;
+        }
         match id {
             CombatantId::Monster(mid) => {
                 if let Some(inst) = self.instances.get_mut(mid) {
@@ -499,9 +500,25 @@ impl CombatTracker {
         }
 
         order.sort_by(|a, b| {
-            let init_a = self.get_initiative(a).unwrap_or(0);
-            let init_b = self.get_initiative(b).unwrap_or(0);
-            init_b.cmp(&init_a) // descending
+            // Rolled initiatives sort descending; unrolled (None) sort after all rolled values,
+            // with deterministic tie-breaking by DEX modifier then display name.
+            let key = |id: &CombatantId| -> (bool, i32, i32) {
+                let init = self.get_initiative(id);
+                let dex = match id {
+                    CombatantId::Monster(mid) => self.instances.get(mid).map(|i| i.dex_mod as i32).unwrap_or(0),
+                    CombatantId::Player(pid) => self.players.get(pid).map(|p| p.initiative_modifier as i32).unwrap_or(0),
+                };
+                (init.is_some(), init.unwrap_or(i32::MIN), dex)
+            };
+            key(b).cmp(&key(a)).then_with(|| {
+                fn tie_key(id: &CombatantId) -> (&str, usize, usize) {
+                    match id {
+                        CombatantId::Monster(mid) => (mid.encounter_id.as_str(), mid.monster_index, mid.instance),
+                        CombatantId::Player(pid) => (pid.as_str(), 0, 0),
+                    }
+                }
+                tie_key(a).cmp(&tie_key(b))
+            })
         });
         self.current_turn = current
             .and_then(|c| order.iter().position(|o| *o == c))

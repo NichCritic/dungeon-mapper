@@ -63,10 +63,10 @@ impl Campaign {
 
     /// Merge party members, skipping duplicates by id.
     pub fn merge_party(&mut self, incoming: Vec<PlayerCharacter>) {
-        let existing_ids: std::collections::HashSet<String> =
+        let mut existing_ids: std::collections::HashSet<String> =
             self.party.iter().map(|pc| pc.id.clone()).collect();
         for pc in incoming {
-            if !existing_ids.contains(&pc.id) {
+            if existing_ids.insert(pc.id.clone()) {
                 self.party.push(pc);
             }
         }
@@ -85,7 +85,9 @@ impl Campaign {
             return None;
         }
         let removed = self.maps.remove(index);
-        if self.active_map >= self.maps.len() {
+        if index < self.active_map {
+            self.active_map -= 1;
+        } else if self.active_map >= self.maps.len() {
             self.active_map = self.maps.len() - 1;
         }
         Some(removed)

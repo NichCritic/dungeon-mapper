@@ -1,17 +1,21 @@
-//! The tools Claude gets: what each one is (for `tools/list`) and what it does to the
-//! open map. Everything here runs on the UI thread, against the app's live state.
+//! The MCP tools exposed to connected agents: what each one is (for `tools/list`)
+//! and what it does to the open map. Everything here runs on the UI thread, against the app's live state.
 
 use std::collections::BTreeSet;
-use std::fmt::Debug;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+pub(super) use super::args::{
+    label_of, names, opt_bool, opt_f32, opt_str, opt_u32, parse_color, parse_cover, parse_enum,
+    parse_floor, parse_light, parse_tag, req_str, resolve_other_map, resolve_room, tool, TAGS,
+};
+use super::render::render_job;
 use super::{encounters, hex, layout, lighting, McpCall, ToolOutput};
 use crate::app::Tab;
 use crate::model::{
-    CaveAlgorithm, Campaign, Connection, ConnectionType, CorridorAngle, CoverKind, OverlapWalls, DecorLight, DecorLightSetting, DecorType, Dungeon,
-    FloorAssignment, Room, RoomDecor, RoomEnvironment, RoomShape, RoomTag, SizeHint, WallKind, Walls,
+    CaveAlgorithm, Campaign, Connection, ConnectionType, CorridorAngle, OverlapWalls, DecorType, Dungeon,
+    FloorAssignment, Room, RoomDecor, RoomEnvironment, RoomShape, SizeHint, WallKind, Walls,
 };
 use crate::notes::{NoteBind, NoteVault};
 use crate::ui::decor_view::DecorViewState;
@@ -28,7 +32,7 @@ pub struct ToolCtx<'a> {
     pub monsters: &'a crate::data::MonsterDatabase,
     /// The bestiary loads in the background at startup.
     pub bestiary_loading: bool,
-    /// What Claude has changed, newest last, for the status bar and the Claude menu.
+    /// What agents have changed, newest last, for the status bar and the Agent menu.
     pub activity: &'a mut Vec<(std::time::Instant, String)>,
     pub dungeon: &'a mut Dungeon,
     pub notes: &'a mut NoteVault,
@@ -53,7 +57,12 @@ pub enum AppAction {
     /// A new map with this name; a hex map of this radius and terrain if given.
     CreateMap(String, Option<(u32, crate::model::HexTerrain)>),
     RemoveOpenMap,
-    Save,
+    /// Load a `.dungeon` campaign file from disk, replacing the open campaign.
+    OpenFile { path: PathBuf, discard_unsaved: bool },
+    /// Start a new, empty unsaved campaign, replacing the open campaign.
+    NewCampaign { name: Option<String>, discard_unsaved: bool },
+    /// Save to the open file (`None`) or Save As to a new `.dungeon` path (`Some`).
+    Save(Option<PathBuf>),
     Undo,
     Redo,
     /// Lay the whole map out again, with this density gap if given.
@@ -67,34 +76,15 @@ pub struct PendingAction {
 }
 
 const TABS: [Tab; 5] = [Tab::Graph, Tab::Spatial, Tab::Decor, Tab::Encounters, Tab::Styled];
-const COVER_KINDS: [CoverKind; 4] = [CoverKind::None, CoverKind::Half, CoverKind::ThreeQuarters, CoverKind::Full];
-const TAGS: [RoomTag; 7] = [
-    RoomTag::Entrance, RoomTag::Boss, RoomTag::Trap, RoomTag::Treasure,
-    RoomTag::Optional, RoomTag::Secret, RoomTag::Rest,
-];
-/// Longest side of a rendered map, in pixels.
-const RENDER_MAX_PX: f32 = 1568.0;
 
 // ------------------------------------------------------------------ definitions
 
-pub(super) fn names<T: Debug>(all: &[T]) -> Vec<String> {
-    all.iter().map(|v| format!("{:?}", v)).collect()
-}
-
-pub(super) fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
-    json!({
-        "name": name,
-        "description": description,
-        "inputSchema": { "type": "object", "properties": properties, "required": required },
-    })
-}
-
-/// The tool list sent to Claude.
+/// The tool list advertised via `tools/list`.
 pub fn definitions() -> Vec<Value> {
     let room = json!({ "type": "string", "description": "Room id, or its label (case-insensitive)" });
     let floor = json!({
         "description": "Floor number, or [lowest, highest] for a room spanning floors",
-        "oneOf": [{ "type": "integer" }, { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 }],
+        "anyOf": [{ "type": "integer" }, { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 }],
     });
     let wall_kind = json!({ "type": "string", "enum": names(&WallKind::ALL) });
     let room_fields = json!({
@@ -125,7 +115,7 @@ pub fn definitions() -> Vec<Value> {
     let cover = json!({ "type": "string", "enum": ["default", "None", "Half", "ThreeQuarters", "Full"], "description": "Cover it grants; default = its type's" });
     let light = json!({
         "description": "\"default\" (its type's light), \"off\", or its own light {bright, dim, color}: radii in grid squares, color [r,g,b]",
-        "oneOf": [
+        "anyOf": [
             { "type": "string", "enum": ["default", "off"] },
             { "type": "object", "properties": {
                 "bright": { "type": "number" }, "dim": { "type": "number" },
@@ -244,17 +234,37 @@ pub fn definitions() -> Vec<Value> {
             "Lay out the whole map again from scratch (the Spatial view's Recompute All). This moves every room, so only when the user asks for it.",
             json!({ "density_gap": { "type": "integer", "minimum": 0, "maximum": 6, "description": "Space between rooms" } }), &[]),
         tool("batch",
-            "Run several tool calls in order, in one go (and one undo step). Stops at the first failure; calls before it stay done. Can't include map switching, saving, undo/redo, rendering or layout recomputes.",
+            "Run several tool calls in order, in one go (and one undo step). Stops at the first failure; calls before it stay done. Can't include map/file switching, saving, undo/redo, rendering or layout recomputes.",
             json!({ "calls": { "type": "array", "items": { "type": "object", "properties": {
                 "tool": { "type": "string" }, "args": { "type": "object" } }, "required": ["tool"] } } }),
             &["calls"]),
-        tool("save", "Save the campaign to its file, as Ctrl+S does. Only works once the user has saved it somewhere.",
-            json!({}), &[]),
+        tool("list_files",
+            "List .dungeon campaign files in a directory. Defaults to the folder of the currently open file, or the working directory if none is open.",
+            json!({
+                "directory": { "type": "string", "description": "Folder to list (supports leading ~/); omit for the current file's folder" },
+            }), &[]),
+        tool("open_file",
+            "Load a .dungeon campaign file from disk into the app, replacing the currently open campaign (the user sees it switch). Refuses if there are unsaved changes unless discard_unsaved=true. Not while the user is presenting.",
+            json!({
+                "path": { "type": "string", "description": "Path to a .dungeon campaign file (supports leading ~/)" },
+                "discard_unsaved": { "type": "boolean", "description": "Discard unsaved changes in the currently open campaign instead of refusing" },
+            }), &["path"]),
+        tool("new_campaign",
+            "Start a new, empty unsaved campaign (as File ▸ New does), replacing the currently open campaign. Refuses if there are unsaved changes unless discard_unsaved=true. Not while the user is presenting.",
+            json!({
+                "name": { "type": "string", "description": "Name for the new campaign" },
+                "discard_unsaved": { "type": "boolean", "description": "Discard unsaved changes in the currently open campaign instead of refusing" },
+            }), &[]),
+        tool("save",
+            "Save the campaign to its open file (as Ctrl+S does), or to a new .dungeon file if path is given (as File ▸ Save As does).",
+            json!({
+                "path": { "type": "string", "description": "Optional .dungeon path to save to (Save As; supports leading ~/)" },
+            }), &[]),
         tool("switch_map",
             "Open another map of the campaign in the app (every other tool works on the open map). Returns the new map's overview.",
             json!({ "map": {
                 "description": "The map's name (case-insensitive) or its index from get_overview",
-                "oneOf": [{ "type": "string" }, { "type": "integer" }],
+                "anyOf": [{ "type": "string" }, { "type": "integer" }],
             } }), &["map"]),
     ]
     .into_iter()
@@ -299,7 +309,16 @@ pub fn map_opened(ctx: &ToolCtx) -> ToolOutput {
     ToolOutput::json(&json!({ "opened": ctx.dungeon.name, "overview": overview(ctx) }))
 }
 
-/// Keep a short log of what Claude did.
+/// The answer to open_file or new_campaign, once the app has switched campaigns.
+pub fn file_opened(ctx: &ToolCtx) -> ToolOutput {
+    ToolOutput::json(&json!({
+        "campaign": ctx.campaign.name,
+        "file": ctx.current_file.map(|p| p.display().to_string()),
+        "overview": overview(ctx),
+    }))
+}
+
+/// Keep a short log of what connected agents did.
 pub fn log_activity(log: &mut Vec<(std::time::Instant, String)>, what: String) {
     log.push((std::time::Instant::now(), what));
     if log.len() > 50 {
@@ -417,7 +436,10 @@ fn run(ctx: &mut ToolCtx, tool: &str, args: &Value) -> Result<Value, String> {
         "set_floor" => set_floor(ctx, args),
         "switch_map" => switch_map(ctx, args),
         "create_map" => create_map(ctx, args),
-        "save" => save(ctx),
+        "list_files" => list_files(ctx, args),
+        "open_file" => open_file(ctx, args),
+        "new_campaign" => new_campaign(ctx, args),
+        "save" => save(ctx, args),
         "rename_map" => rename_map(ctx, args),
         "set_map" => set_map(ctx, args),
         "rename_campaign" => rename_campaign(ctx, args),
@@ -431,122 +453,6 @@ fn run(ctx: &mut ToolCtx, tool: &str, args: &Value) -> Result<Value, String> {
     }
 }
 
-// ------------------------------------------------------------------ arguments
-
-pub(super) fn req_str<'v>(args: &'v Value, key: &str) -> Result<&'v str, String> {
-    args.get(key).and_then(Value::as_str).ok_or_else(|| format!("Missing '{}'", key))
-}
-
-pub(super) fn opt_str<'v>(args: &'v Value, key: &str) -> Option<&'v str> {
-    args.get(key).and_then(Value::as_str)
-}
-
-pub(super) fn opt_f32(args: &Value, key: &str) -> Result<Option<f32>, String> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v.as_f64().map(|n| Some(n as f32)).ok_or_else(|| format!("'{}' must be a number", key)),
-    }
-}
-
-pub(super) fn opt_u32(args: &Value, key: &str) -> Result<Option<u32>, String> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_u64()
-            .filter(|n| *n >= 1 && *n <= 200)
-            .map(|n| Some(n as u32))
-            .ok_or_else(|| format!("'{}' must be a whole number from 1 to 200", key)),
-    }
-}
-
-pub(super) fn opt_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v.as_bool().map(Some).ok_or_else(|| format!("'{}' must be true or false", key)),
-    }
-}
-
-/// Match an enum by name, ignoring case, spaces, dashes and underscores.
-pub(super) fn parse_enum<T: Copy + Debug>(all: &[T], s: &str, what: &str) -> Result<T, String> {
-    let squash = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
-    let want = squash(s);
-    all.iter()
-        .copied()
-        .find(|v| squash(&format!("{:?}", v)) == want)
-        .ok_or_else(|| format!("Unknown {} '{}'. One of: {}", what, s, names(all).join(", ")))
-}
-
-fn parse_floor(v: &Value) -> Result<FloorAssignment, String> {
-    if let Some(f) = v.as_i64() {
-        return Ok(FloorAssignment::Single(f as i32));
-    }
-    match v.as_array().map(|a| a.iter().map(Value::as_i64).collect::<Vec<_>>()).as_deref() {
-        Some([Some(a), Some(b)]) if a == b => Ok(FloorAssignment::Single(*a as i32)),
-        Some([Some(a), Some(b)]) => Ok(FloorAssignment::Half(*a as i32, *b as i32)),
-        _ => Err("'floor' must be a floor number or [lowest, highest]".into()),
-    }
-}
-
-fn parse_tag(s: &str) -> RoomTag {
-    TAGS.iter()
-        .find(|t| t.label().eq_ignore_ascii_case(s.trim()))
-        .cloned()
-        .unwrap_or_else(|| RoomTag::Custom(s.trim().to_string()))
-}
-
-fn parse_cover(s: &str) -> Result<Option<CoverKind>, String> {
-    if s.eq_ignore_ascii_case("default") {
-        return Ok(None);
-    }
-    parse_enum(&COVER_KINDS, s, "cover").map(Some)
-}
-
-fn parse_light(v: &Value) -> Result<DecorLightSetting, String> {
-    match v {
-        Value::String(s) if s.eq_ignore_ascii_case("default") => Ok(DecorLightSetting::Default),
-        Value::String(s) if s.eq_ignore_ascii_case("off") => Ok(DecorLightSetting::Off),
-        Value::Object(_) => {
-            let bright = opt_f32(v, "bright")?.ok_or("light needs 'bright'")?.max(0.0);
-            let dim = opt_f32(v, "dim")?.ok_or("light needs 'dim'")?.max(bright);
-            let color = match v.get("color").and_then(Value::as_array) {
-                Some(c) if c.len() == 3 => {
-                    let ch = |i: usize| c[i].as_u64().map(|n| n.min(255) as u8).ok_or("color must be [r,g,b]");
-                    [ch(0)?, ch(1)?, ch(2)?]
-                }
-                Some(_) => return Err("color must be [r,g,b]".into()),
-                None => DecorLight::TORCH.color,
-            };
-            Ok(DecorLightSetting::Custom(DecorLight { bright, dim, color }))
-        }
-        _ => Err("light must be \"default\", \"off\" or {bright, dim, color}".into()),
-    }
-}
-
-/// A room by id, or by its label when exactly one room has it.
-pub(super) fn resolve_room(d: &Dungeon, r: &str) -> Result<String, String> {
-    // On a hex map an encounter's home is a hex, or nothing for the random table
-    if d.hex_map.is_some() {
-        if r.trim().eq_ignore_ascii_case("random") {
-            return Ok(String::new());
-        }
-        return hex::resolve_hex(d, r).map(|h| h.id.clone());
-    }
-    if let Some(room) = d.graph.room_by_id(r) {
-        return Ok(room.id.clone());
-    }
-    let matches: Vec<&Room> = d.graph.rooms.iter().filter(|x| x.label.eq_ignore_ascii_case(r.trim())).collect();
-    match matches.as_slice() {
-        [one] => Ok(one.id.clone()),
-        [] => Err(format!("No room '{}' on this map. get_overview lists the rooms.", r)),
-        many => Err(format!(
-            "{} rooms are labelled '{}'; use an id: {}",
-            many.len(),
-            r,
-            many.iter().map(|x| x.id.as_str()).collect::<Vec<_>>().join(", ")
-        )),
-    }
-}
-
 // ------------------------------------------------------------------ reading
 
 fn floor_json(f: &FloorAssignment) -> Value {
@@ -557,18 +463,6 @@ fn floor_json(f: &FloorAssignment) -> Value {
             json!([lo, hi])
         }
     }
-}
-
-pub(super) fn label_of(d: &Dungeon, id: &str) -> String {
-    if let Some(map) = &d.hex_map {
-        if id.is_empty() {
-            return "the random table".into();
-        }
-        if let Some(hex) = map.hexes.iter().find(|h| h.id == id) {
-            return hex.name();
-        }
-    }
-    d.graph.room_by_id(id).map(|r| r.label.clone()).unwrap_or_else(|| id.to_string())
 }
 
 fn room_summary(d: &Dungeon, room: &Room) -> Value {
@@ -921,11 +815,7 @@ fn detail_map_arg(ctx: &ToolCtx, args: &Value) -> Result<Option<Option<String>>,
         Some(Value::Null) => Ok(Some(None)),
         Some(v) => {
             let name = v.as_str().ok_or("'detail_map' must be a map's name")?;
-            let active = ctx.campaign.active_map;
-            ctx.campaign.maps.iter().enumerate()
-                .find(|(i, m)| *i != active && m.name.eq_ignore_ascii_case(name.trim()))
-                .map(|(_, m)| Some(Some(m.id.clone())))
-                .ok_or_else(|| format!("No other map called '{}'. get_overview lists the maps.", name))
+            resolve_other_map(ctx.campaign, name).map(|id| Some(Some(id)))
         }
     }
 }
@@ -949,7 +839,7 @@ fn update_room(ctx: &mut ToolCtx, args: &Value) -> Result<Value, String> {
     // The layout never resizes a placed room by itself; apply it as the sidebar does.
     if old_size != Some(new_size) {
         crate::ui::sidebar::resize_placed_room(ctx.dungeon, &id, Some(new_size.0), Some(new_size.1));
-        crate::ui::spatial_view::reroute_room(ctx.dungeon, &id);
+        crate::model::layout_ops::reroute_room(ctx.dungeon, &id);
         ctx.spatial.cave_contours_dirty = true;
     }
     Ok(room_summary(ctx.dungeon, ctx.dungeon.graph.room_by_id(&id).unwrap()))
@@ -1071,7 +961,7 @@ fn update_connection(ctx: &mut ToolCtx, args: &Value) -> Result<Value, String> {
         c.double_door = b;
     }
     for room in &rooms {
-        crate::ui::spatial_view::reroute_room(ctx.dungeon, room);
+        crate::model::layout_ops::reroute_room(ctx.dungeon, room);
     }
     Ok(connection_summary(ctx.dungeon, ctx.dungeon.graph.connection_by_id(id).unwrap()))
 }
@@ -1400,9 +1290,9 @@ fn recompute_layout(ctx: &mut ToolCtx, args: &Value) -> Result<Value, String> {
 }
 
 /// Tools a batch can't run: they need the app between calls, or reply later.
-const NOT_IN_BATCH: [&str; 11] = [
-    "batch", "render_map", "switch_map", "create_map", "remove_map", "save", "undo", "redo",
-    "recompute_layout", "simulate_encounter", "focus_room",
+const NOT_IN_BATCH: [&str; 13] = [
+    "batch", "render_map", "switch_map", "create_map", "remove_map", "open_file", "new_campaign",
+    "save", "undo", "redo", "recompute_layout", "simulate_encounter", "focus_room",
 ];
 
 fn batch(ctx: &mut ToolCtx, args: &Value) -> Result<Value, String> {
@@ -1446,120 +1336,125 @@ fn delete_note(ctx: &mut ToolCtx, args: &Value) -> Result<Value, String> {
     Ok(json!({ "deleted": id }))
 }
 
-fn save(ctx: &mut ToolCtx) -> Result<Value, String> {
+fn expand_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Path cannot be empty.".into());
+    }
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .ok_or("Could not resolve '~' because no home directory is set.")?;
+        if trimmed == "~" {
+            return Ok(home);
+        }
+        return Ok(home.join(&trimmed[2..]));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+fn validate_save_path(raw: &str) -> Result<PathBuf, String> {
+    let path = expand_path(raw)?;
+    if path.file_name().is_none() {
+        return Err("Path must point to a .dungeon file, not a directory.".into());
+    }
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("dungeon") => Ok(path),
+        None => Ok(path.with_extension("dungeon")),
+        Some(_) => Err("Campaign files must have a .dungeon extension.".into()),
+    }
+}
+
+fn list_files(ctx: &ToolCtx, args: &Value) -> Result<Value, String> {
+    let dir = match opt_str(args, "directory").map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => expand_path(raw)?,
+        None => ctx
+            .current_file
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())
+            .ok_or("Could not determine a directory to list; pass 'directory'.")?,
+    };
+    let entries = std::fs::read_dir(&dir)
+        .map_err(|e| format!("Couldn't read directory '{}': {}", dir.display(), e))?;
+    let mut files: Vec<(String, PathBuf, u64, Option<u64>)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_dungeon = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("dungeon"));
+        if !is_dungeon {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let meta = entry.metadata().ok();
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modified = meta
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+        files.push((name, path, size, modified));
+    }
+    files.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    let current = ctx.current_file.map(|p| p.display().to_string());
+    Ok(json!({
+        "directory": dir.display().to_string(),
+        "current_file": current,
+        "files": files.into_iter().map(|(name, path, size_bytes, modified_unix)| json!({
+            "name": name,
+            "path": path.display().to_string(),
+            "size_bytes": size_bytes,
+            "modified_unix": modified_unix,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+fn open_file(ctx: &mut ToolCtx, args: &Value) -> Result<Value, String> {
+    if ctx.presenting {
+        return Err("The user is presenting; ask them to stop first.".into());
+    }
+    let path = expand_path(req_str(args, "path")?)?;
+    let discard_unsaved = opt_bool(args, "discard_unsaved")?.unwrap_or(false);
+    app_only(ctx, AppAction::OpenFile { path, discard_unsaved })
+}
+
+fn new_campaign(ctx: &mut ToolCtx, args: &Value) -> Result<Value, String> {
+    if ctx.presenting {
+        return Err("The user is presenting; ask them to stop first.".into());
+    }
+    let name = opt_str(args, "name")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let discard_unsaved = opt_bool(args, "discard_unsaved")?.unwrap_or(false);
+    app_only(ctx, AppAction::NewCampaign { name, discard_unsaved })
+}
+
+fn save(ctx: &mut ToolCtx, args: &Value) -> Result<Value, String> {
+    if let Some(raw) = opt_str(args, "path").map(str::trim).filter(|s| !s.is_empty()) {
+        let path = validate_save_path(raw)?;
+        return app_only(ctx, AppAction::Save(Some(path)));
+    }
     if ctx.current_file.is_none() {
-        return Err("The campaign has never been saved, so it has no file yet. Ask the user to save it (File ▸ Save As); after that this tool works.".into());
+        return Err("The campaign has never been saved, so it has no file yet. Pass 'path' to save to a new .dungeon file, or ask the user to save it (File ▸ Save As).".into());
     }
-    ctx.app_action = Some(AppAction::Save);
-    Ok(Value::Null)
-}
-
-// ------------------------------------------------------------------ rendering
-
-/// A picture of a hex map, with a caption placing each hex in it.
-fn hex_render_job(map: crate::model::HexMap, theme: crate::model::Theme, players: bool) -> Result<RenderJob, String> {
-    let shown: Vec<crate::model::HexCoord> = crate::render::hex::visible_hexes(&map, players).into_iter().collect();
-    let ext = map.extents(&shown).ok_or(if players { "The players haven't seen any hexes yet." } else { "The map has no hexes." })?;
-    Ok(Box::new(move || {
-        let scale = (RENDER_MAX_PX / (ext.2 - ext.0).max(ext.3 - ext.1)).clamp(0.5, 4.0);
-        let (png, (ox, oy)) = crate::ui::hex_view::render_png(&map, &theme, players, ext, scale).ok_or("Couldn't draw the map")?;
-        let mut caption = format!(
-            "{}Hex map, {} hexes shown, each {} miles across ({} px from side to side). The image has no text; hex centres in pixels:",
-            if players { "What the players see. " } else { "" },
-            shown.len(),
-            map.miles_per_hex,
-            (crate::model::HEX_SIZE * 1.732 * scale) as i32,
-        );
-        for c in &shown {
-            let Some(hex) = map.hex(*c) else { continue };
-            let (x, y) = map.orientation.center(*c);
-            caption.push_str(&format!("\n- [{}, {}] {} ({}): ({}, {})", c.q, c.r, hex.name(), hex.terrain.label(),
-                ((x - ox) * scale) as i32, ((y - oy) * scale) as i32));
-        }
-        Ok(ToolOutput::png(&png, caption))
-    }))
-}
-
-type RenderJob = Box<dyn FnOnce() -> Result<ToolOutput, String> + Send>;
-
-/// Snapshot what the render needs; the returned job draws it off the UI thread.
-fn render_job(ctx: &ToolCtx, args: &Value) -> Result<RenderJob, String> {
-    let d = &*ctx.dungeon;
-    if let Some(map) = &d.hex_map {
-        return hex_render_job(map.clone(), d.theme.clone(), opt_bool(args, "players")?.unwrap_or(false));
-    }
-    let layout = d.layout.as_ref()
-        .ok_or("The map hasn't been laid out yet: open the Spatial view in the app first.")?;
-    let floor = if opt_bool(args, "all_floors")?.unwrap_or(false) {
-        None
-    } else {
-        match args.get("floor") {
-            Some(v) if !v.is_null() => Some(v.as_i64().ok_or("'floor' must be a whole number")? as i32),
-            _ => *ctx.current_floor,
-        }
-    };
-    let layout = match floor {
-        Some(f) => layout.filtered_to_floor(&d.graph, f),
-        None => layout.clone(),
-    };
-    if layout.rooms.is_empty() {
-        return Err(match floor {
-            Some(f) => format!("Nothing is laid out on floor {}.", f),
-            None => "Nothing is laid out yet.".into(),
-        });
-    }
-    let players = opt_bool(args, "players")?.unwrap_or(false);
-    let (graph, theme, feet_per_square) = (d.graph.clone(), d.theme.clone(), d.feet_per_square);
-    Ok(Box::new(move || {
-        use crate::util::GRID_PX;
-        let (min_x, min_y, max_x, max_y) = layout.extents();
-        let margin = 1;
-        let (gw, gh) = ((max_x - min_x + 2 * margin) as f32, (max_y - min_y + 2 * margin) as f32);
-        let px = (RENDER_MAX_PX / gw.max(gh)).clamp(4.0, 40.0).floor();
-        let mut renderer = crate::render::ImageRenderer::new((gw * px) as u32, (gh * px) as u32, px / GRID_PX);
-        renderer.offset_x = (min_x - margin) as f32 * GRID_PX;
-        renderer.offset_y = (min_y - margin) as f32 * GRID_PX;
-        let options = crate::render::themed::RenderOptions {
-            show_grid: true,
-            show_labels: true,
-            show_notes: false,
-            show_secrets: !players,
-            show_decor: true,
-            show_lighting: true,
-        };
-        crate::render::themed::render_themed(&mut renderer, &graph, &layout, &theme, &options);
-        let mut png = std::io::Cursor::new(Vec::new());
-        renderer.image.write_to(&mut png, image::ImageFormat::Png).map_err(|e| e.to_string())?;
-        let (ox, oy) = ((min_x - margin) as f32, (min_y - margin) as f32);
-        let mut caption = format!(
-            "{}. Each grid square ({} ft) is {} px; the top-left pixel is grid ({}, {}).\n\
-             The image has no text, so here is where each room is (bounding box):",
-            floor.map_or("All floors".to_string(), |f| format!("Floor {}", f)),
-            feet_per_square,
-            px,
-            ox,
-            oy,
-        );
-        for rl in &layout.rooms {
-            let (x0, y0, x1, y1) = rl.aabb();
-            let label = graph.room_by_id(&rl.room_id).map_or("?", |r| r.label.as_str());
-            caption.push_str(&format!(
-                "\n- {}: grid ({}, {}) to ({}, {}); pixels ({}, {}) to ({}, {})",
-                label, x0, y0, x1, y1,
-                ((x0 - ox) * px) as i32, ((y0 - oy) * px) as i32,
-                ((x1 - ox) * px) as i32, ((y1 - oy) * px) as i32,
-            ));
-        }
-        if !players && graph.connections.iter().any(|e| e.connection.connection_type == ConnectionType::Secret) {
-            caption.push_str("\nSecret doors aren't marked in the image; get_overview lists them.");
-        }
-        Ok(ToolOutput::png(png.get_ref(), caption))
-    }))
+    app_only(ctx, AppAction::Save(None))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::render::RenderJob;
+    use crate::model::{CoverKind, DecorLightSetting, RoomTag};
 
     struct Fixture {
         campaign: Campaign,
@@ -2264,5 +2159,55 @@ mod tests {
         let gone = f.call("remove_hexes", json!({ "hexes": [[-1, 0]] })).unwrap();
         assert_eq!(gone["encounters_removed"], 1);
         assert!(!f.dungeon.encounters.iter().any(|e| e.name == "Watchers"));
+    }
+
+    #[test]
+    fn file_tools_validate_paths_and_list_dungeon_files() {
+        let mut f = Fixture::new();
+        let dir = std::env::temp_dir().join(format!("dm-mcp-files-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("beta.dungeon"), "{}").unwrap();
+        std::fs::write(dir.join("alpha.dungeon"), "{}").unwrap();
+        std::fs::write(dir.join("ignore.txt"), "hi").unwrap();
+
+        let listed = f.call("list_files", json!({ "directory": dir.display().to_string() })).unwrap();
+        let names: Vec<&str> = listed["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["alpha.dungeon", "beta.dungeon"]);
+
+        // open_file forwards AppAction::OpenFile
+        let target = dir.join("alpha.dungeon");
+        f.call("open_file", json!({ "path": target.display().to_string(), "discard_unsaved": true })).unwrap();
+        assert_eq!(
+            f.app_action,
+            Some(AppAction::OpenFile { path: target.clone(), discard_unsaved: true })
+        );
+
+        // new_campaign forwards AppAction::NewCampaign
+        f.call("new_campaign", json!({ "name": "Underdark", "discard_unsaved": false })).unwrap();
+        assert_eq!(
+            f.app_action,
+            Some(AppAction::NewCampaign { name: Some("Underdark".into()), discard_unsaved: false })
+        );
+
+        // save with path appends .dungeon when omitted and rejects non-.dungeon extensions
+        let no_ext = dir.join("fresh");
+        f.call("save", json!({ "path": no_ext.display().to_string() })).unwrap();
+        assert_eq!(f.app_action, Some(AppAction::Save(Some(dir.join("fresh.dungeon")))));
+        assert!(f.call("save", json!({ "path": dir.join("bad.txt").display().to_string() })).is_err());
+
+        // file-switching tools are rejected inside batch
+        assert!(f
+            .call("batch", json!({ "calls": [{ "tool": "open_file", "args": { "path": "a.dungeon" } }] }))
+            .is_err());
+        assert!(f
+            .call("batch", json!({ "calls": [{ "tool": "new_campaign", "args": {} }] }))
+            .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

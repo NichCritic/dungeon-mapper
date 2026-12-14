@@ -6,8 +6,8 @@ use serde_json::{json, Value};
 use super::tools::{
     label_of, names, opt_bool, opt_f32, opt_str, opt_u32, parse_enum, req_str, resolve_room, tool, ToolCtx,
 };
+use crate::model::layout_ops;
 use crate::model::{BoundsRect, ElevationSection, ElevationType, RoomGroup};
-use crate::ui::spatial_view;
 
 pub fn definitions() -> Vec<Value> {
     let room = json!({ "type": "string", "description": "Room id, or its label (case-insensitive)" });
@@ -69,7 +69,7 @@ pub fn definitions() -> Vec<Value> {
         tool("add_bounds", "Draw a labelled bounds rectangle around the whole map as laid out.",
             json!({ "label": { "type": "string" } }), &[]),
         tool("remove_bounds", "Remove a bounds rectangle.",
-            json!({ "bounds": { "description": "Its label, or its index from get_overview", "oneOf": [{ "type": "string" }, { "type": "integer" }] } }),
+            json!({ "bounds": { "description": "Its label, or its index from get_overview", "anyOf": [{ "type": "string" }, { "type": "integer" }] } }),
             &["bounds"]),
     ]
 }
@@ -104,14 +104,14 @@ fn move_room(ctx: &mut ToolCtx, args: &Value) -> Result<Value, String> {
     let (dx, dy) = (whole("x")?.map_or(0, |x| x - rl.x), whole("y")?.map_or(0, |y| y - rl.y));
     let rotation = opt_f32(args, "rotation")?.map(|r| (r + 180.0).rem_euclid(360.0) - 180.0);
     if dx != 0 || dy != 0 {
-        spatial_view::move_room_by(ctx.dungeon, &id, dx, dy);
+        layout_ops::move_room_by(ctx.dungeon, &id, dx, dy);
     }
     if let Some(r) = rotation {
         if let Some(rl) = ctx.dungeon.layout.as_mut().and_then(|l| l.room_by_id_mut(&id)) {
             rl.rotation = r;
         }
     }
-    spatial_view::reroute_room(ctx.dungeon, &id);
+    layout_ops::reroute_room(ctx.dungeon, &id);
     ctx.spatial.cave_contours_dirty = true;
     let rl = ctx.dungeon.layout.as_ref().and_then(|l| l.room_by_id(&id)).ok_or("Room vanished")?;
     Ok(json!({ "room": label_of(ctx.dungeon, &id), "x": rl.x, "y": rl.y, "rotation": rl.rotation }))
@@ -242,8 +242,8 @@ fn pull_inside_container(ctx: &mut ToolCtx, gi: usize) -> (Vec<String>, Vec<Stri
         match spot {
             Some((x, y)) => {
                 let (dx, dy) = (x - rl.x, y - rl.y);
-                spatial_view::move_room_by(ctx.dungeon, &id, dx, dy);
-                spatial_view::reroute_room(ctx.dungeon, &id);
+                layout_ops::move_room_by(ctx.dungeon, &id, dx, dy);
+                layout_ops::reroute_room(ctx.dungeon, &id);
                 moved.push(label);
             }
             None => too_big.push(label),
@@ -306,15 +306,15 @@ fn transform_group(ctx: &mut ToolCtx, args: &Value) -> Result<Value, String> {
     match req_str(args, "action")? {
         "duplicate" => {
             let before = ctx.dungeon.graph.groups.len();
-            spatial_view::duplicate_group(ctx.dungeon, &room_ids, gi);
+            layout_ops::duplicate_group(ctx.dungeon, &room_ids, gi);
             let Some(copy) = ctx.dungeon.graph.groups.get(before) else {
                 return Err("Nothing to duplicate: the group's rooms aren't placed yet.".into());
             };
             return Ok(json!({ "duplicated": group_summary(ctx, copy) }));
         }
-        "rotate" => spatial_view::rotate_group(ctx.dungeon, &room_ids),
-        "flip_horizontal" => spatial_view::flip_group(ctx.dungeon, &room_ids, true),
-        "flip_vertical" => spatial_view::flip_group(ctx.dungeon, &room_ids, false),
+        "rotate" => layout_ops::rotate_group(ctx.dungeon, &room_ids),
+        "flip_horizontal" => layout_ops::flip_group(ctx.dungeon, &room_ids, true),
+        "flip_vertical" => layout_ops::flip_group(ctx.dungeon, &room_ids, false),
         other => return Err(format!("Unknown action '{}'", other)),
     }
     ctx.spatial.cave_contours_dirty = true;

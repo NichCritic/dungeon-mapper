@@ -86,7 +86,7 @@ impl Interior<'_> {
                         ts.push(t);
                     }
                 }
-                ts.sort_by(|x, y| x.partial_cmp(y).unwrap());
+                ts.sort_by(|x, y| x.total_cmp(y));
                 for w in ts.windows(2) {
                     if w[1] - w[0] < 1e-6 {
                         continue;
@@ -154,7 +154,7 @@ impl Interior<'_> {
                         }
                     }
                 }
-                ts.sort_by(|x, y| x.partial_cmp(y).unwrap());
+                ts.sort_by(|x, y| x.total_cmp(y));
                 for w in ts.windows(2) {
                     let (t0, t1) = (w[0], w[1]);
                     if t1 - t0 < 1e-6 {
@@ -331,7 +331,7 @@ pub fn visible_parts(a: Pt, b: Pt, hidden_by: &[Interior<'_>]) -> Vec<(Pt, Pt)> 
     if spans.is_empty() {
         return vec![(a, b)];
     }
-    spans.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
+    spans.sort_by(|x, y| x.0.total_cmp(&y.0));
     let at = |t: f32| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
     let mut out = Vec::new();
     let mut cur = 0.0;

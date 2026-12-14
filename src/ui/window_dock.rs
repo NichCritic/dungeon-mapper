@@ -162,13 +162,16 @@ pub fn dock_window<R>(
     result
 }
 
-/// Bottom tab bar listing minimized windows. Draws nothing when none are minimized.
-pub fn window_bar(ctx: &egui::Context) {
+/// Bottom tab bar listing minimized windows, then `others`: tabs the caller acts on
+/// (combats running on other maps). Returns the index of the one clicked, if any.
+/// Draws nothing when there's nothing to list.
+pub fn window_bar(ctx: &egui::Context, others: &[(String, String)]) -> Option<usize> {
     let dock = WindowDock::load(ctx);
     let minimized: Vec<DockWindow> = dock.minimized().collect();
-    if minimized.is_empty() {
-        return;
+    if minimized.is_empty() && others.is_empty() {
+        return None;
     }
+    let mut clicked = None;
     egui::TopBottomPanel::bottom("window_bar").show(ctx, |ui| {
         ui.horizontal_wrapped(|ui| {
             for w in minimized {
@@ -182,8 +185,15 @@ pub fn window_bar(ctx: &egui::Context) {
                 }
                 ui.add_space(6.0);
             }
+            for (i, (label, tip)) in others.iter().enumerate() {
+                if ui.button(label).on_hover_text(tip).clicked() {
+                    clicked = Some(i);
+                }
+                ui.add_space(6.0);
+            }
         });
     });
+    clicked
 }
 
 #[cfg(test)]

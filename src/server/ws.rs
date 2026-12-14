@@ -38,7 +38,12 @@ pub fn run_server(
                 let mut peek_buf = [0u8; 4096];
                 if let Ok(n) = stream.peek(&mut peek_buf) {
                     let request = String::from_utf8_lossy(&peek_buf[..n]);
-                    if request.contains("Upgrade: websocket") || request.contains("upgrade: websocket") {
+                    if request.to_ascii_lowercase().contains("upgrade: websocket") {
+                        const MAX_CLIENTS: usize = 32;
+                        if websocket_clients.len() >= MAX_CLIENTS {
+                            drop(stream);
+                            continue;
+                        }
                         // WebSocket upgrade
                         match accept(stream) {
                             Ok(ws) => {
@@ -99,25 +104,30 @@ pub fn run_server(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
-        // Cleanup disconnected clients by trying to flush
+        // Cleanup disconnected clients and respond to pings
         let mut disconnected = Vec::new();
         for (i, ws) in websocket_clients.iter_mut().enumerate() {
-            // Try reading to detect disconnects
             match ws.read() {
-                Ok(Message::Close(_)) | Err(_) => {
-                    // Check if it's just a WouldBlock (non-blocking socket)
-                    // tungstenite wraps WouldBlock in its own error
+                Ok(Message::Close(_)) => {
                     disconnected.push(i);
                 }
                 Ok(Message::Ping(data)) => {
                     let _ = ws.send(Message::Pong(data));
                 }
+                Err(tungstenite::Error::Io(ref e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => {
+                    disconnected.push(i);
+                }
                 _ => {}
             }
         }
-        // Only remove truly disconnected ones (skip WouldBlock)
-        // Since we set non-blocking, read errors are expected for idle clients
-        // We rely on send failures above for cleanup instead
+        if !disconnected.is_empty() {
+            for i in disconnected.into_iter().rev() {
+                websocket_clients.remove(i);
+            }
+            connected_clients.store(websocket_clients.len(), Ordering::Relaxed);
+        }
     }
 
     // Close all clients
@@ -127,6 +137,7 @@ pub fn run_server(
 }
 
 fn serve_html(mut stream: TcpStream) {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     // Read the full request (we already peeked, now consume it)
     let mut buf = [0u8; 4096];
     let _ = stream.read(&mut buf);

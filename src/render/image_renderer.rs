@@ -207,7 +207,7 @@ impl MapRenderer for ImageRenderer {
                     xs.push(x0 + (sy - y0) / (y1 - y0) * (x1 - x0));
                 }
             }
-            xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            xs.sort_by(|a, b| a.total_cmp(b));
             for pair in xs.chunks(2) {
                 if pair.len() < 2 {
                     break;

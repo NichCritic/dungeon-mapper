@@ -449,8 +449,9 @@ fn handle_interactions(
         }
     }
 
-    // Copy (Ctrl+C) — only when canvas is focused or hovered
-    let copy = (response.has_focus() || response.hovered())
+    // Copy (Ctrl+C) — only when canvas is focused or hovered and no text input has focus
+    let copy = !ui.ctx().wants_keyboard_input()
+        && (response.has_focus() || response.hovered())
         && ui.input(|i| i.key_pressed(egui::Key::C) && i.modifiers.command);
     if copy && !state.selection.rooms.is_empty() {
         let selected_rooms: Vec<Room> = state.selection.rooms.iter()
@@ -467,8 +468,9 @@ fn handle_interactions(
         state.clipboard = Some(GraphClipboard { rooms: selected_rooms, connections: selected_connections, positions });
     }
 
-    // Paste (Ctrl+V) — only when canvas is focused or hovered
-    let paste = (response.has_focus() || response.hovered())
+    // Paste (Ctrl+V) — only when canvas is focused or hovered and no text input has focus
+    let paste = !ui.ctx().wants_keyboard_input()
+        && (response.has_focus() || response.hovered())
         && ui.input(|i| i.key_pressed(egui::Key::V) && i.modifiers.command);
     if paste {
         if let Some(clip) = state.clipboard.clone() {

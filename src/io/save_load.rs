@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use crate::model::{Campaign, Dungeon};
@@ -6,19 +7,63 @@ use crate::model::{Campaign, Dungeon};
 /// Current save file format version. Increment when the data model changes.
 const CURRENT_VERSION: u32 = 12;
 
-/// Versioned save file envelope (version 2+: campaign-based).
-#[derive(serde::Serialize, serde::Deserialize)]
-struct SaveFile {
+/// Borrowed versioned save file envelope for zero-DOM serialization.
+#[derive(serde::Serialize)]
+struct SaveFileRef<'a> {
     version: u32,
-    campaign: serde_json::Value,
+    campaign: &'a Campaign,
+}
+
+/// Write `contents` to `path` atomically via a sibling temporary file + rename,
+/// so a crash or disk-full error never truncates an existing file.
+pub(crate) fn atomic_write_file(path: &Path, contents: &[u8]) -> Result<(), String> {
+    atomic_write_impl(path, contents, false)
+}
+
+/// Like [`atomic_write_file`], but creates the file with owner-only permissions (`0o600` on Unix)
+/// for credential/token files.
+pub(crate) fn atomic_write_private_file(path: &Path, contents: &[u8]) -> Result<(), String> {
+    atomic_write_impl(path, contents, true)
+}
+
+fn atomic_write_impl(path: &Path, contents: &[u8], private: bool) -> Result<(), String> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp_path = parent.join(format!(".{}.{}.tmp", file_name, uuid::Uuid::new_v4()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(contents)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.to_string());
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 /// Serialize a campaign into a versioned JSON string.
 fn serialize_versioned(campaign: &Campaign) -> Result<String, String> {
-    let campaign_value = serde_json::to_value(campaign).map_err(|e| e.to_string())?;
-    let save_file = SaveFile {
+    let save_file = SaveFileRef {
         version: CURRENT_VERSION,
-        campaign: campaign_value,
+        campaign,
     };
     serde_json::to_string_pretty(&save_file).map_err(|e| e.to_string())
 }
@@ -39,6 +84,12 @@ pub fn serialize_campaign_json(campaign: &Campaign) -> Result<String, String> {
 /// - Version 2+: campaign format ({ version, campaign })
 fn deserialize_versioned(json: &str) -> Result<Campaign, String> {
     let mut campaign = parse_versioned(json)?;
+    if campaign.maps.is_empty() {
+        return Err("Save file campaign contains no maps".to_string());
+    }
+    if campaign.active_map >= campaign.maps.len() {
+        campaign.active_map = campaign.maps.len() - 1;
+    }
     // Older versions left deleted rooms in their groups
     for map in &mut campaign.maps {
         map.graph.prune_groups();
@@ -49,8 +100,13 @@ fn deserialize_versioned(json: &str) -> Result<Campaign, String> {
 fn parse_versioned(json: &str) -> Result<Campaign, String> {
     let raw: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
 
-    if let Some(version) = raw.get("version").and_then(|v| v.as_u64()) {
-        let version = version as u32;
+    if let Some(version_u64) = raw.get("version").and_then(|v| v.as_u64()) {
+        let version = u32::try_from(version_u64).map_err(|_| {
+            format!(
+                "Save file version {} is newer than this application supports (max: {})",
+                version_u64, CURRENT_VERSION
+            )
+        })?;
         if version >= 2 {
             // Campaign format
             let campaign_value = raw.get("campaign")
@@ -151,6 +207,18 @@ pub struct CreatureExportData {
     pub custom_monsters: Vec<crate::model::monster::CustomMonster>,
 }
 
+/// Load and parse a campaign directly from a file path on disk.
+pub fn load_campaign_from_path(path: &Path) -> Result<Campaign, String> {
+    let json = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    deserialize_versioned(&json)
+}
+
+/// Save a campaign directly to a file path on disk atomically.
+pub fn save_campaign_to_path_sync(campaign: &Campaign, path: &Path) -> Result<(), String> {
+    let json = serialize_versioned(campaign)?;
+    atomic_write_file(path, json.as_bytes())
+}
+
 /// Save a campaign directly to a known file path (no dialog).
 /// Returns a receiver that will produce the result. The campaign is cloned and
 /// serialized on the background thread: cloning is a fraction of the cost of
@@ -159,9 +227,7 @@ pub fn save_campaign_to_path(campaign: &Campaign, path: PathBuf) -> mpsc::Receiv
     let (tx, rx) = mpsc::channel();
     let campaign = campaign.clone();
     std::thread::spawn(move || {
-        let result = serialize_versioned(&campaign)
-            .and_then(|json| std::fs::write(&path, &json).map_err(|e| e.to_string()))
-            .map(|_| path);
+        let result = save_campaign_to_path_sync(&campaign, &path).map(|_| path);
         let _ = tx.send(FileOpResult::Saved(result));
     });
     rx
@@ -188,7 +254,7 @@ fn with_dialog(
 }
 
 fn write_file(path: &PathBuf, contents: &str) -> Result<(), String> {
-    std::fs::write(path, contents).map_err(|e| e.to_string())
+    atomic_write_file(path, contents.as_bytes())
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &PathBuf) -> Result<T, String> {
@@ -217,11 +283,7 @@ pub fn load_campaign_async() -> mpsc::Receiver<FileOpResult> {
     with_dialog(
         || rfd::AsyncFileDialog::new().set_title("Open Dungeon").add_filter("Dungeon File", &["dungeon"]),
         false,
-        |path| FileOpResult::Loaded(
-            std::fs::read_to_string(&path).map_err(|e| e.to_string())
-                .and_then(|json| deserialize_versioned(&json))
-                .map(|c| (c, path)),
-        ),
+        |path| FileOpResult::Loaded(load_campaign_from_path(&path).map(|c| (c, path))),
     )
 }
 

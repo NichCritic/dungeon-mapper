@@ -405,7 +405,7 @@ fn render_block(
     match block {
         Block::Heading { level, spans } => {
             ui.add_space(if *level <= 2 { 8.0 } else { 5.0 });
-            let size = HEADING_SIZES[(*level as usize - 1).min(5)];
+            let size = HEADING_SIZES[(*level as usize).saturating_sub(1).min(5)];
             spans_ui(ui, spans, size, true, action);
             if *level <= 2 {
                 ui.add_space(1.0);
@@ -623,9 +623,23 @@ fn word_tokens(s: &str) -> Vec<String> {
 pub fn toggle_task_line(src: &str, line: usize) -> String {
     let mut lines: Vec<String> = src.lines().map(str::to_string).collect();
     if let Some(l) = lines.get_mut(line) {
-        if let Some(pos) = l.find("[ ]") {
+        // Match the task checkbox strictly right after the leading list bullet (`- `, `* `, `+ `)
+        let trimmed_start = l.len() - l.trim_start().len();
+        let rest = &l[trimmed_start..];
+        let after_bullet = rest
+            .strip_prefix("- ")
+            .or_else(|| rest.strip_prefix("* "))
+            .or_else(|| rest.strip_prefix("+ "));
+        if let Some(after) = after_bullet {
+            let box_offset = trimmed_start + 2;
+            if after.starts_with("[ ]") {
+                l.replace_range(box_offset..box_offset + 3, "[x]");
+            } else if after.starts_with("[x]") || after.starts_with("[X]") {
+                l.replace_range(box_offset..box_offset + 3, "[ ]");
+            }
+        } else if let Some(pos) = l.find("[ ]") {
             l.replace_range(pos..pos + 3, "[x]");
-        } else if let Some(pos) = l.to_lowercase().find("[x]") {
+        } else if let Some(pos) = l.find("[x]").or_else(|| l.find("[X]")) {
             l.replace_range(pos..pos + 3, "[ ]");
         }
     }

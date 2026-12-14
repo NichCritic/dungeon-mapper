@@ -1,10 +1,14 @@
+mod cloud;
+mod updater_ui;
+
+use crate::app::cloud::CloudSyncController;
+use crate::app::updater_ui::UpdateController;
 use crate::data::MonsterDatabase;
 use crate::history::UndoHistory;
 use crate::model::combat_stats::CombatStatsCache;
 use crate::model::{Campaign, CustomMonster, Dungeon, Encounter, EncounterType, HexCoord, MonsterRef};
 use crate::presentation::PresentationState;
 use crate::server::PresentationServer;
-use crate::updater;
 use crate::ui::annotations::{self, AnnotationModeState};
 use crate::ui::decor_view::{self, DecorViewState};
 use crate::ui::encounters_view::{self, EncountersViewState};
@@ -21,26 +25,18 @@ const CACHE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_mill
 /// How long the map must go unedited before other views' renders are pre-warmed.
 const PREWARM_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
 
-fn restart_app() -> ! {
-    let exe = std::env::current_exe().expect("Failed to get current exe path");
+fn restart_app() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("Failed to get current exe path: {}", e))?;
     let args: Vec<String> = std::env::args().skip(1).collect();
     std::process::Command::new(exe)
         .args(&args)
         .spawn()
-        .expect("Failed to restart application");
+        .map_err(|e| format!("Failed to restart application: {}", e))?;
     std::process::exit(0);
 }
 
 /// How long typing must pause before dirty notes are written to their .md files.
 const NOTES_FLUSH_DELAY: std::time::Duration = std::time::Duration::from_millis(1200);
-
-/// Result wrapper for async cloud sync operations.
-enum CloudSyncOp {
-    Login(crate::io::cloud_sync::LoginResult),
-    SyncDone(crate::io::cloud_sync::SyncResult, crate::io::cloud_sync::CloudSyncState),
-    FileList(Result<Vec<crate::io::cloud_sync::DriveFile>, String>, crate::io::cloud_sync::CloudSyncState),
-    Opened(Result<String, String>, crate::io::cloud_sync::CloudSyncState),
-}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Tab {
@@ -86,12 +82,16 @@ pub struct DungeonApp {
     last_server_push_hash: u64,
     /// In-flight background render of the server PNG; signals when it finishes.
     pending_server_png: Option<std::sync::mpsc::Receiver<()>>,
-    /// Which map the player view shows. None = same as DM's active map.
-    player_map_index: Option<usize>,
+    /// Which map the player view shows (by map id). None = same as DM's active map.
+    player_map_id: Option<String>,
     /// Dungeon snapshot for the player view when it differs from DM view.
     player_dungeon: Option<Dungeon>,
-    /// Presentation state for the player view when it differs from DM view.
-    player_presentation: Option<PresentationState>,
+    /// Presentation state (fog, combat, ...) of the maps that aren't open, by map id:
+    /// leaving a map parks it here and opening it again picks it back up, so a fight
+    /// on a battle map carries on while the DM looks at the hex map.
+    parked_presentations: std::collections::HashMap<String, PresentationState>,
+    /// The map just opened brought back a combat: show its tracker.
+    reopen_combat_tracker: bool,
 
     // Annotation mode
     pub annotation_mode: bool,
@@ -106,16 +106,8 @@ pub struct DungeonApp {
     /// Maps available for import (shown in import dialog).
     import_candidates: Option<Campaign>,
 
-    // Cloud sync
-    cloud_sync: crate::io::cloud_sync::CloudSyncState,
-    /// Whether cloud sync is enabled for the current file.
-    cloud_sync_enabled: bool,
-    /// Pending cloud sync operation (login, push, pull).
-    pending_cloud_op: Option<std::sync::mpsc::Receiver<CloudSyncOp>>,
-    /// Status message from last cloud operation.
-    cloud_status: Option<String>,
-    /// Drive file list for "Open from Drive" dialog.
-    drive_file_list: Option<Vec<crate::io::cloud_sync::DriveFile>>,
+    // Cloud sync (encapsulated so campaign replacement always resets Drive file binding)
+    cloud: CloudSyncController,
 
     // Undo/Redo
     pub history: UndoHistory,
@@ -125,20 +117,14 @@ pub struct DungeonApp {
     pub current_file: Option<std::path::PathBuf>,
     /// Hash of the dungeon at last save (to detect unsaved changes for auto-save).
     last_saved_hash: u64,
+    /// Hash of the dungeon snapshot currently being saved asynchronously.
+    pending_save_hash: Option<u64>,
     /// Time of last auto-save.
     last_autosave: std::time::Instant,
-    /// True when the auto-save timer has elapsed and we're waiting for the next change.
+    /// True when the auto-save timer has elapsed and we're waiting to save.
     autosave_due: bool,
-    /// Committed hash from previous frame, used to detect new commits for auto-save.
-    last_autosave_hash: u64,
-    // Auto-update
-    pending_update_check: Option<std::sync::mpsc::Receiver<updater::UpdateStatus>>,
-    available_update: Option<updater::UpdateInfo>,
-    pending_update_apply: Option<std::sync::mpsc::Receiver<updater::ApplyStatus>>,
-    update_ready_to_restart: bool,
-    update_error: Option<String>,
-    show_update_dialog: bool,
-    last_update_check: std::time::Instant,
+    // Auto-update (encapsulated state machine + dialogs)
+    updater: UpdateController,
 
     /// Set when the layout solver refuses to run (e.g. a containment cycle),
     /// shown as a dismissible dialog. Cleared on the next successful solve.
@@ -163,8 +149,8 @@ pub struct DungeonApp {
     /// Debounce: write dirty notes to disk once typing pauses.
     notes_dirty_since: Option<std::time::Instant>,
 
-    /// The MCP server Claude Code connects to, and its settings.
-    pub claude: crate::mcp::ClaudeLink,
+    /// The MCP server AI agents connect to, and its settings.
+    pub mcp: crate::mcp::McpLink,
 }
 
 impl Default for DungeonApp {
@@ -213,31 +199,23 @@ impl Default for DungeonApp {
             server_port: 8080,
             last_server_push_hash: 0,
             pending_server_png: None,
-            player_map_index: None,
+            player_map_id: None,
             player_dungeon: None,
-            player_presentation: None,
+            parked_presentations: std::collections::HashMap::new(),
+            reopen_combat_tracker: false,
             annotation_mode: false,
             annotation_state: AnnotationModeState::default(),
             help_mode: false,
             pending_file_op: None,
             pending_monster_db,
             import_candidates: None,
-            cloud_sync: crate::io::cloud_sync::load_state(),
-            cloud_sync_enabled: false,
-            pending_cloud_op: None,
-            cloud_status: None,
-            drive_file_list: None,
-            pending_update_check: updater::check_for_update(),
-            available_update: None,
-            pending_update_apply: None,
-            update_ready_to_restart: false,
-            update_error: None,
-            show_update_dialog: false,
+            cloud: CloudSyncController::load(),
+            updater: UpdateController::new(),
             layout_error: None,
-            last_update_check: std::time::Instant::now(),
             history,
             current_file: None,
             last_saved_hash: initial_hash,
+            pending_save_hash: None,
             last_autosave: std::time::Instant::now(),
             autosave_due: false,
             last_prewarm_hash: 0,
@@ -249,8 +227,7 @@ impl Default for DungeonApp {
             note_vault: crate::notes::NoteVault::default(),
             notes_state: crate::ui::notes_panel::NotesPanelState::default(),
             notes_dirty_since: None,
-            last_autosave_hash: initial_hash,
-            claude: crate::mcp::ClaudeLink::load(),
+            mcp: crate::mcp::McpLink::load(),
         }
     }
 }
@@ -318,25 +295,39 @@ impl DungeonApp {
         };
     }
 
+    /// Reset all 6 editor view states together (called on map switch / campaign load / new).
+    fn reset_editor_views(&mut self) {
+        self.graph_state = GraphEditorState::default();
+        self.spatial_state = SpatialViewState::default();
+        self.decor_state = DecorViewState::default();
+        self.encounters_state = EncountersViewState::default();
+        self.styled_state = StyledViewState::default();
+        self.hex_state = HexViewState::default();
+    }
+
     /// Switch to a different map in the campaign.
     fn switch_to_map(&mut self, index: usize) {
         if index == self.campaign.active_map || index >= self.campaign.maps.len() {
             return;
         }
-        // Save current map back
+        // Save current map back, parking its presentation state (and any combat)
+        self.sync_session();
         self.sync_party_from_dungeon();
         self.sync_dungeon_to_campaign();
+        if let Some(p) = self.presentation.take() {
+            self.parked_presentations.insert(self.dungeon.id.clone(), p);
+        }
         // Switch
         self.campaign.switch_map(index);
         self.load_dungeon_from_campaign();
-        // Reset view state
-        self.graph_state = GraphEditorState::default();
-        self.spatial_state = SpatialViewState::default();
-        self.decor_state = DecorViewState::default();
-        self.styled_state = StyledViewState::default();
-        self.hex_state = HexViewState::default();
+        self.reset_editor_views();
         self.presenting = false;
-        self.presentation = None;
+        self.presentation = self.parked_presentations.remove(&self.dungeon.id);
+        if let Some(p) = &mut self.presentation {
+            // Encounters added while it was parked (a fight brought from the hex map)
+            p.place_new_encounters(&self.dungeon);
+            self.reopen_combat_tracker = p.combat_tracker.is_some();
+        }
         self.last_graph_snapshot = self.graph_hash();
         self.history.reset(&self.dungeon);
     }
@@ -355,43 +346,22 @@ impl DungeonApp {
             Ok(campaign) => {
                 self.campaign = campaign;
                 self.load_dungeon_from_campaign();
-                self.graph_state = GraphEditorState::default();
+                self.reset_editor_views();
                 self.presenting = false;
                 self.presentation = None;
-                self.player_map_index = None;
+                self.player_map_id = None;
                 self.player_dungeon = None;
-                self.player_presentation = None;
+                self.parked_presentations.clear();
                 self.last_graph_snapshot = self.graph_hash();
                 self.history.reset(&self.dungeon);
                 self.last_saved_hash = self.history.committed_hash();
-                self.cloud_status = Some(success_msg.to_string());
+                self.pending_save_hash = None;
+                self.cloud.set_ok_status(success_msg);
             }
             Err(e) => {
-                self.cloud_status = Some(format!("Failed to parse file: {}", e));
+                self.cloud.set_err_status(format!("Failed to parse file: {}", e));
             }
         }
-    }
-
-    /// Trigger an async push to Google Drive.
-    fn trigger_cloud_push(&mut self) {
-        let json = match crate::io::save_load::serialize_campaign_json(&self.campaign) {
-            Ok(j) => j,
-            Err(e) => {
-                self.cloud_status = Some(format!("Sync serialize error: {}", e));
-                return;
-            }
-        };
-        let state = self.cloud_sync.clone();
-        let name = self.campaign.name.clone();
-        let version = self.campaign.version;
-        let rx = crate::io::cloud_sync::sync_push_async(state, json, name, version);
-        let (tx2, rx2) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            if let Ok((result, new_state)) = rx.recv() {
-                let _ = tx2.send(CloudSyncOp::SyncDone(result, new_state));
-            }
-        });
-        self.pending_cloud_op = Some(rx2);
     }
 
     fn graph_hash(&self) -> u64 {
@@ -631,18 +601,23 @@ impl DungeonApp {
         }
     }
 
+    /// The map the players see and its presentation state: the DM's, unless the
+    /// players were left on another map (whose state is parked).
+    fn player_source(&self) -> Option<(&Dungeon, &PresentationState)> {
+        if self.player_map_id.as_deref().is_some_and(|id| id != self.dungeon.id) {
+            let dungeon = self.player_dungeon.as_ref()?;
+            Some((dungeon, self.parked_presentations.get(&dungeon.id)?))
+        } else {
+            Some((&self.dungeon, self.presentation.as_ref()?))
+        }
+    }
+
     /// Snapshot what the web server's player PNG needs and return the job that renders
     /// and encodes it. On a large map that takes a second or more, so it runs on a
     /// background thread rather than stalling the session.
     fn player_png_job(&self) -> Option<Box<dyn FnOnce() -> Option<Vec<u8>> + Send + 'static>> {
         // Use player-specific map if it differs from DM view
-        let (dungeon, pres) = if self.player_map_index.is_some()
-            && self.player_map_index != Some(self.campaign.active_map)
-        {
-            (self.player_dungeon.as_ref()?, self.player_presentation.as_ref()?)
-        } else {
-            (&self.dungeon, self.presentation.as_ref()?)
-        };
+        let (dungeon, pres) = self.player_source()?;
         if dungeon.hex_map.is_some() {
             return Some(Box::new(hex_view::player_hex_png(dungeon)?));
         }
@@ -976,8 +951,8 @@ impl eframe::App for DungeonApp {
 
         // Sync campaign party into working dungeon at frame start
         self.sync_party_to_dungeon();
-        // Before the views take the shared floor, so a floor Claude picks reaches them
-        self.serve_claude(ctx);
+        // Before the views take the shared floor, so a floor an agent picks reaches them
+        self.serve_mcp(ctx);
         // A hex map has only its own view
         if self.dungeon.hex_map.is_some() {
             self.active_tab = Tab::Hex;
@@ -1009,49 +984,74 @@ impl eframe::App for DungeonApp {
 }
 
 impl DungeonApp {
-    /// Run the tool calls Claude Code made since the last frame, against the live map.
+    /// Run the tool calls MCP agents made since the last frame, against the live map.
     /// Their edits are picked up by the undo history at the end of the frame.
-    fn serve_claude(&mut self, ctx: &egui::Context) {
-        self.claude.ensure_running(ctx);
-        let calls = self.claude.take_calls();
+    fn serve_mcp(&mut self, ctx: &egui::Context) {
+        self.mcp.ensure_running(ctx);
+        let calls = self.mcp.take_calls();
         if calls.is_empty() {
             return;
         }
         for call in calls {
+            if call.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                continue;
+            }
             // One at a time: a map change must land before the next call runs.
-            let pending = crate::mcp::tools::handle(&mut self.claude_tools(), call);
-            // Place what Claude added straight away, whichever view is open, so it
+            let pending = crate::mcp::tools::handle(&mut self.mcp_tools(), call);
+            // Place what the agent added straight away, whichever view is open, so it
             // shows up on the map (the views only lay out the map while on screen),
             // and so the change and its placement undo together.
             self.place_new_rooms();
             if let Some(pending) = pending {
-                use crate::mcp::tools::{log_activity, map_opened, AppAction};
+                use crate::mcp::tools::{file_opened, log_activity, map_opened, AppAction};
                 let reply = match pending.action {
                     AppAction::OpenMap(idx) => {
                         self.change_map(idx);
-                        log_activity(&mut self.claude.activity, format!("opened map {}", self.dungeon.name));
-                        map_opened(&self.claude_tools())
+                        log_activity(&mut self.mcp.activity, format!("opened map {}", self.dungeon.name));
+                        map_opened(&self.mcp_tools())
                     }
                     AppAction::CreateMap(name, hex) => {
                         self.create_map(match hex {
                             Some((radius, terrain)) => Dungeon::new_hex(name, radius, terrain),
                             None => Dungeon::new(name),
                         });
-                        log_activity(&mut self.claude.activity, format!("created map {}", self.dungeon.name));
-                        map_opened(&self.claude_tools())
+                        log_activity(&mut self.mcp.activity, format!("created map {}", self.dungeon.name));
+                        map_opened(&self.mcp_tools())
                     }
                     AppAction::RemoveOpenMap => {
                         let name = self.dungeon.name.clone();
                         self.remove_open_map();
-                        log_activity(&mut self.claude.activity, format!("removed map {}", name));
-                        map_opened(&self.claude_tools())
+                        log_activity(&mut self.mcp.activity, format!("removed map {}", name));
+                        map_opened(&self.mcp_tools())
+                    }
+                    AppAction::OpenFile { path, discard_unsaved } => {
+                        match self.open_campaign_file_sync(path, discard_unsaved) {
+                            Ok(opened_path) => {
+                                let label = opened_path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| opened_path.display().to_string());
+                                log_activity(&mut self.mcp.activity, format!("opened {}", label));
+                                file_opened(&self.mcp_tools())
+                            }
+                            Err(e) => crate::mcp::ToolOutput::error(e),
+                        }
+                    }
+                    AppAction::NewCampaign { name, discard_unsaved } => {
+                        match self.new_campaign_checked(name, discard_unsaved) {
+                            Ok(()) => {
+                                log_activity(&mut self.mcp.activity, format!("started new campaign {}", self.campaign.name));
+                                file_opened(&self.mcp_tools())
+                            }
+                            Err(e) => crate::mcp::ToolOutput::error(e),
+                        }
                     }
                     AppAction::Undo | AppAction::Redo => {
                         let undo = pending.action == AppAction::Undo;
                         let done = if undo { self.history.undo(&mut self.dungeon) } else { self.history.redo(&mut self.dungeon) };
                         if done {
                             self.after_history_restore(ctx);
-                            log_activity(&mut self.claude.activity, if undo { "undid a change".into() } else { "redid a change".into() });
+                            log_activity(&mut self.mcp.activity, if undo { "undid a change".into() } else { "redid a change".into() });
                             crate::mcp::ToolOutput::json(&serde_json::json!({ "done": if undo { "undo" } else { "redo" } }))
                         } else {
                             crate::mcp::ToolOutput::error(if undo { "Nothing to undo." } else { "Nothing to redo." })
@@ -1062,19 +1062,30 @@ impl DungeonApp {
                             self.spatial_state.density_gap = g;
                         }
                         self.solve_layout_full();
-                        log_activity(&mut self.claude.activity, "laid the map out again".into());
+                        log_activity(&mut self.mcp.activity, "laid the map out again".into());
                         match &self.layout_error {
                             Some(e) => crate::mcp::ToolOutput::error(e.clone()),
                             None => crate::mcp::ToolOutput::json(&serde_json::json!({ "laid_out": self.dungeon.graph.rooms.len() })),
                         }
                     }
-                    AppAction::Save => match self.save_to_current_file() {
-                        Ok(path) => {
-                            log_activity(&mut self.claude.activity, "saved the campaign".into());
-                            crate::mcp::ToolOutput::json(&serde_json::json!({ "saving_to": path.display().to_string() }))
+                    AppAction::Save(target_path) => {
+                        let save_as = target_path.is_some();
+                        match self.save_campaign_sync(target_path) {
+                            Ok(path) => {
+                                if save_as {
+                                    let label = path
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().to_string())
+                                        .unwrap_or_else(|| path.display().to_string());
+                                    log_activity(&mut self.mcp.activity, format!("saved campaign to {}", label));
+                                } else {
+                                    log_activity(&mut self.mcp.activity, "saved the campaign".into());
+                                }
+                                crate::mcp::ToolOutput::json(&serde_json::json!({ "saved_to": path.display().to_string() }))
+                            }
+                            Err(e) => crate::mcp::ToolOutput::error(e),
                         }
-                        Err(e) => crate::mcp::ToolOutput::error(e),
-                    },
+                    }
                 };
                 let _ = pending.reply.send(reply);
             }
@@ -1103,18 +1114,144 @@ impl DungeonApp {
         self.sync_session();
         self.sync_party_from_dungeon();
         self.sync_dungeon_to_campaign();
+        self.pending_save_hash = Some(self.history.committed_hash());
         self.pending_file_op = Some(crate::io::save_load::save_campaign_to_path(&self.campaign, path.clone()));
         Ok(path)
     }
 
-    /// The app state Claude's tools work on.
-    fn claude_tools(&mut self) -> crate::mcp::tools::ToolCtx<'_> {
+    fn has_unsaved_changes(&self) -> bool {
+        self.history.committed_hash() != self.last_saved_hash || self.note_vault.has_unsaved()
+    }
+
+    /// Replace the active campaign with one loaded from `path`.
+    fn apply_loaded_campaign(&mut self, campaign: Campaign, path: std::path::PathBuf) {
+        self.campaign = campaign;
+        self.load_dungeon_from_campaign();
+        self.reset_editor_views();
+        self.presenting = false;
+        self.presentation = None;
+        self.player_map_id = None;
+        self.player_dungeon = None;
+        self.parked_presentations.clear();
+        self.cloud.reset_campaign_binding();
+        self.note_vault.reset();
+        self.note_vault.attach(&path);
+        self.notes_state = crate::ui::notes_panel::NotesPanelState::default();
+        self.current_file = Some(path);
+        self.sync_notes();
+        // Sync snapshot so auto-solve doesn't re-route saved corridors
+        self.last_graph_snapshot = self.graph_hash();
+        self.history.reset(&self.dungeon);
+        self.last_saved_hash = self.history.committed_hash();
+        self.pending_save_hash = None;
+        // Trigger immediate render cache pre-warming (skip debounce)
+        self.prewarm_immediate = true;
+    }
+
+    /// Reset the app to a fresh, empty unsaved campaign.
+    fn reset_to_new_campaign(&mut self, name: Option<String>) {
+        let mut campaign = Campaign::default();
+        if let Some(name) = name {
+            campaign.name = name;
+        }
+        self.campaign = campaign;
+        self.load_dungeon_from_campaign();
+        self.reset_editor_views();
+        self.presenting = false;
+        self.presentation = None;
+        self.player_map_id = None;
+        self.player_dungeon = None;
+        self.parked_presentations.clear();
+        self.cloud.reset_campaign_binding();
+        self.last_graph_snapshot = self.graph_hash();
+        self.history.reset(&self.dungeon);
+        self.current_file = None;
+        self.note_vault.reset();
+        self.notes_state = crate::ui::notes_panel::NotesPanelState::default();
+        self.last_saved_hash = self.history.committed_hash();
+        self.pending_save_hash = None;
+    }
+
+    /// Synchronously open a `.dungeon` campaign file (used by MCP `open_file`).
+    fn open_campaign_file_sync(
+        &mut self,
+        path: std::path::PathBuf,
+        discard_unsaved: bool,
+    ) -> Result<std::path::PathBuf, String> {
+        if self.presenting {
+            return Err("The user is presenting; ask them to stop first.".into());
+        }
+        if self.pending_file_op.is_some() {
+            return Err("Another file operation is in progress; try again in a moment.".into());
+        }
+        self.history.checkpoint(&self.dungeon);
+        if !discard_unsaved && self.has_unsaved_changes() {
+            return Err("The current campaign has unsaved changes. Call save first, or pass discard_unsaved=true to discard them.".into());
+        }
+        let campaign = crate::io::save_load::load_campaign_from_path(&path)
+            .map_err(|e| format!("Couldn't open '{}': {}", path.display(), e))?;
+        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        self.apply_loaded_campaign(campaign, canonical.clone());
+        Ok(canonical)
+    }
+
+    /// Start a fresh campaign if safe to replace the current one (used by MCP `new_campaign`).
+    fn new_campaign_checked(
+        &mut self,
+        name: Option<String>,
+        discard_unsaved: bool,
+    ) -> Result<(), String> {
+        if self.presenting {
+            return Err("The user is presenting; ask them to stop first.".into());
+        }
+        if self.pending_file_op.is_some() {
+            return Err("Another file operation is in progress; try again in a moment.".into());
+        }
+        self.history.checkpoint(&self.dungeon);
+        if !discard_unsaved && self.has_unsaved_changes() {
+            return Err("The current campaign has unsaved changes. Call save first, or pass discard_unsaved=true to discard them.".into());
+        }
+        self.reset_to_new_campaign(name);
+        Ok(())
+    }
+
+    /// Synchronously save the campaign to `target_path` or the currently open file (used by MCP `save`).
+    fn save_campaign_sync(
+        &mut self,
+        target_path: Option<std::path::PathBuf>,
+    ) -> Result<std::path::PathBuf, String> {
+        if self.pending_file_op.is_some() {
+            return Err("Another file operation is in progress; try again in a moment.".into());
+        }
+        let path = match target_path {
+            Some(p) => p,
+            None => self.current_file.clone().ok_or("The campaign has no file yet.")?,
+        };
+        self.history.checkpoint(&self.dungeon);
+        self.sync_session();
+        self.sync_party_from_dungeon();
+        self.sync_dungeon_to_campaign();
+        crate::io::save_load::save_campaign_to_path_sync(&self.campaign, &path)
+            .map_err(|e| format!("Couldn't save '{}': {}", path.display(), e))?;
+        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        self.note_vault.attach(&canonical);
+        self.current_file = Some(canonical.clone());
+        self.sync_notes();
+        self.history.checkpoint(&self.dungeon);
+        self.last_saved_hash = self.history.committed_hash();
+        self.pending_save_hash = None;
+        self.cloud.trigger_push_if_enabled(&self.campaign);
+        Ok(canonical)
+    }
+
+    /// The app state MCP tools work on.
+    fn mcp_tools(&mut self) -> crate::mcp::tools::ToolCtx<'_> {
         crate::mcp::tools::ToolCtx {
             campaign: &mut self.campaign,
             combat_stats: &mut self.combat_stats_cache,
             monsters: &self.monster_db,
             bestiary_loading: self.pending_monster_db.is_some(),
-            activity: &mut self.claude.activity,
+            activity: &mut self.mcp.activity,
             dungeon: &mut self.dungeon,
             notes: &mut self.note_vault,
             current_floor: &mut self.current_floor,
@@ -1132,104 +1269,128 @@ impl DungeonApp {
         }
     }
 
-    /// The Claude menu: switch the Claude Code connection on or off and set it up.
-    fn claude_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("Claude", |ui| {
-            let mut enabled = self.claude.enabled();
-            if ui.checkbox(&mut enabled, "Let Claude Code connect").changed() {
-                self.claude.set_enabled(enabled);
+    /// The Agent menu: toggle the MCP server and copy connection details for any agent.
+    fn agent_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("Agent", |ui| {
+            let mut enabled = self.mcp.enabled();
+            if ui.checkbox(&mut enabled, "Allow MCP agents to connect").changed() {
+                self.mcp.set_enabled(enabled);
             }
-            ui.weak("Claude can then read and edit the open map.\nIts edits show up live and undo with Ctrl+Z.");
+            ui.weak("Any MCP-compatible agent can read and edit the open map.\nIts edits show up live and undo with Ctrl+Z.");
             ui.separator();
-            if let Some(e) = &self.claude.error {
+            if let Some(e) = &self.mcp.error {
                 ui.colored_label(egui::Color32::from_rgb(230, 120, 90), e);
-            } else if self.claude.is_running() {
-                ui.label(format!("Listening on 127.0.0.1:{}", self.claude.port()));
-                let calls = self.claude.stats.calls.load(std::sync::atomic::Ordering::Relaxed);
-                match self.claude.stats.last_tool.lock().ok().and_then(|l| l.clone()) {
+            } else if self.mcp.is_running() {
+                ui.label(format!("Listening on {}", self.mcp.endpoint_url()));
+                if let Some(client) = self.mcp.stats.last_client.lock().ok().and_then(|c| c.clone()) {
+                    ui.label(format!("Client: {}", client));
+                }
+                let calls = self.mcp.stats.calls.load(std::sync::atomic::Ordering::Relaxed);
+                match self.mcp.stats.last_tool.lock().ok().and_then(|l| l.clone()) {
                     Some(tool) => ui.label(format!("{} calls, last: {}", calls, tool)),
                     None => ui.weak("No calls yet"),
                 };
             }
-            if !self.claude.activity.is_empty() {
+            if !self.mcp.activity.is_empty() {
                 ui.separator();
                 ui.label("Recent changes:");
-                for (at, what) in self.claude.activity.iter().rev().take(8) {
+                for (at, what) in self.mcp.activity.iter().rev().take(8) {
                     ui.weak(format!("{} ({} ago)", what, crate::mcp::ago(at.elapsed())));
                 }
             }
             if !enabled {
                 ui.horizontal(|ui| {
                     ui.label("Port:");
-                    let mut port = self.claude.port();
+                    let mut port = self.mcp.port();
                     if crate::ui::canvas_common::num_input_u16(ui, &mut port, 60.0) {
-                        self.claude.set_port(port);
+                        self.mcp.set_port(port);
                     }
                 });
             }
             ui.separator();
             if ui
-                .button("Copy setup command")
-                .on_hover_text("Registers Dungeon Mapper with Claude Code. Run it once in a terminal.")
+                .button("Copy MCP config (JSON)")
+                .on_hover_text("Standard mcpServers JSON snippet for MCP-compatible agents.")
                 .clicked()
             {
-                ui.ctx().copy_text(self.claude.setup_command());
+                ui.ctx().copy_text(self.mcp.mcp_config_json());
                 ui.close_menu();
             }
-            ui.weak("Run it once in a terminal, then start `claude`\nand ask about your map.");
+            if ui
+                .button("Copy endpoint URL")
+                .on_hover_text("Streamable HTTP MCP endpoint URL.")
+                .clicked()
+            {
+                ui.ctx().copy_text(self.mcp.endpoint_url());
+                ui.close_menu();
+            }
+            if ui
+                .button("Copy bearer token")
+                .on_hover_text("Token for the Authorization: Bearer <token> header.")
+                .clicked()
+            {
+                ui.ctx().copy_text(self.mcp.token().to_string());
+                ui.close_menu();
+            }
+            ui.weak("Streamable HTTP MCP server.\nAuthenticate with Authorization: Bearer <token>.");
         });
+    }
+
+    /// Flush pending notes, stop background servers, and relaunch the app.
+    fn finish_and_restart(&mut self) {
+        self.note_vault.flush();
+        if let Some(server) = &mut self.server {
+            server.stop();
+        }
+        self.server = None;
+        if let Err(e) = restart_app() {
+            self.updater.set_restart_error(e);
+        }
     }
 
     /// Poll the background jobs: bestiary load, file operations, cloud sync and updates.
     fn poll_background_tasks(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+
         // Poll background monster database load
         if let Some(rx) = &self.pending_monster_db {
-            if let Ok(db) = rx.try_recv() {
-                self.monster_db = db;
-                self.pending_monster_db = None;
+            match rx.try_recv() {
+                Ok(db) => {
+                    self.monster_db = db;
+                    self.pending_monster_db = None;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    eprintln!("Bestiary loader thread exited unexpectedly");
+                    self.pending_monster_db = None;
+                }
+                Err(TryRecvError::Empty) => {}
             }
         }
 
         // Poll pending async file operation
         if let Some(rx) = &self.pending_file_op {
-            if let Ok(result) = rx.try_recv() {
+            match rx.try_recv() {
+                Ok(result) => {
                 use crate::io::save_load::FileOpResult;
                 match result {
                     FileOpResult::Loaded(Ok((campaign, path))) => {
-                        self.campaign = campaign;
-                        self.load_dungeon_from_campaign();
-                        self.graph_state = GraphEditorState::default();
-                        self.presenting = false;
-                        self.presentation = None;
-                        self.player_map_index = None;
-                        self.player_dungeon = None;
-                        self.player_presentation = None;
-                        // Sync snapshot so auto-solve doesn't re-route saved corridors
-                        self.last_graph_snapshot = self.graph_hash();
-                        self.history.reset(&self.dungeon);
-                        self.note_vault.attach(&path);
-                        self.current_file = Some(path);
-                        self.last_saved_hash = self.history.committed_hash();
-                        self.sync_notes();
-                        // Trigger immediate render cache pre-warming (skip debounce)
-                        self.prewarm_immediate = true;
+                        self.apply_loaded_campaign(campaign, path);
                     }
                     FileOpResult::Loaded(Err(e)) => eprintln!("Load error: {}", e),
                     FileOpResult::Saved(Ok(path)) => {
                         self.note_vault.attach(&path);
                         self.current_file = Some(path);
-                        self.last_saved_hash = self.history.committed_hash();
+                        self.last_saved_hash = self.pending_save_hash.take().unwrap_or_else(|| self.history.committed_hash());
                         self.sync_notes();
-                        self.note_vault.flush();
-                        if self.update_ready_to_restart {
-                            restart_app();
+                        if self.updater.ready_to_restart() {
+                            self.finish_and_restart();
                         }
-                        // Auto-push to Drive if sync is enabled
-                        if self.cloud_sync_enabled && self.cloud_sync.is_logged_in() && self.pending_cloud_op.is_none() {
-                            self.trigger_cloud_push();
-                        }
+                        self.cloud.trigger_push_if_enabled(&self.campaign);
                     }
-                    FileOpResult::Saved(Err(e)) => eprintln!("Save error: {}", e),
+                    FileOpResult::Saved(Err(e)) => {
+                        self.pending_save_hash = None;
+                        eprintln!("Save error: {}", e);
+                    }
                     FileOpResult::ExportedPng(Ok(())) => {}
                     FileOpResult::ExportedPng(Err(e)) => eprintln!("Export error: {}", e),
                     FileOpResult::ExportedEncounters(Ok(())) => {}
@@ -1275,110 +1436,32 @@ impl DungeonApp {
                         self.import_candidates = Some(source_campaign);
                     }
                     FileOpResult::ImportedMap(Err(e)) => eprintln!("Map import error: {}", e),
-                    FileOpResult::Cancelled => {}
+                    FileOpResult::Cancelled => {
+                        self.pending_save_hash = None;
+                    }
                 }
                 self.pending_file_op = None;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    eprintln!("File operation thread exited unexpectedly");
+                    self.pending_save_hash = None;
+                    self.pending_file_op = None;
+                }
+                Err(TryRecvError::Empty) => {}
             }
         }
 
         // Poll pending cloud sync operation
-        if let Some(rx) = &self.pending_cloud_op {
-            if let Ok(op) = rx.try_recv() {
-                match op {
-                    CloudSyncOp::Login(crate::io::cloud_sync::LoginResult::Success(tokens)) => {
-                        self.cloud_sync.tokens = Some(tokens);
-                        crate::io::cloud_sync::save_state(&self.cloud_sync);
-                        self.cloud_status = Some("Logged in to Google Drive".into());
-                    }
-                    CloudSyncOp::Login(crate::io::cloud_sync::LoginResult::Error(e)) => {
-                        self.cloud_status = Some(format!("Login failed: {}", e));
-                    }
-                    CloudSyncOp::SyncDone(result, new_state) => {
-                        self.cloud_sync = new_state;
-                        match result {
-                            crate::io::cloud_sync::SyncResult::Uploaded => {
-                                self.cloud_status = Some("Synced to Drive".into());
-                            }
-                            crate::io::cloud_sync::SyncResult::Downloaded(json) => {
-                                self.load_campaign_from_json(&json, "Downloaded newer version from Drive");
-                            }
-                            crate::io::cloud_sync::SyncResult::Conflict { local_version, remote_version } => {
-                                self.cloud_status = Some(format!(
-                                    "Conflict! Local v{} vs remote v{}. Pull to get remote version, or force push to overwrite.",
-                                    local_version, remote_version
-                                ));
-                            }
-                            crate::io::cloud_sync::SyncResult::NotLoggedIn => {
-                                self.cloud_sync_enabled = false;
-                                self.cloud_status = Some("Not logged in".into());
-                            }
-                            crate::io::cloud_sync::SyncResult::Error(e) => {
-                                self.cloud_status = Some(format!("Sync error: {}", e));
-                            }
-                        }
-                    }
-                    CloudSyncOp::FileList(Ok(files), new_state) => {
-                        self.cloud_sync = new_state;
-                        self.drive_file_list = Some(files);
-                    }
-                    CloudSyncOp::FileList(Err(e), new_state) => {
-                        self.cloud_sync = new_state;
-                        self.cloud_status = Some(format!("Failed to list Drive files: {}", e));
-                    }
-                    CloudSyncOp::Opened(Ok(json), new_state) => {
-                        self.cloud_sync = new_state;
-                        self.cloud_sync_enabled = true;
-                        self.load_campaign_from_json(&json, "Opened from Drive");
-                    }
-                    CloudSyncOp::Opened(Err(e), new_state) => {
-                        self.cloud_sync = new_state;
-                        self.cloud_status = Some(format!("Failed to open from Drive: {}", e));
-                    }
-                }
-                self.pending_cloud_op = None;
-            }
+        if let Some((json, msg)) = self.cloud.poll() {
+            self.load_campaign_from_json(&json, msg);
         }
 
-        // Poll update check
-        if let Some(rx) = &self.pending_update_check {
-            if let Ok(status) = rx.try_recv() {
-                self.last_update_check = std::time::Instant::now();
-                match status {
-                    updater::UpdateStatus::Available(info) => {
-                        self.available_update = Some(info);
-                    }
-                    updater::UpdateStatus::Error(e) => {
-                        eprintln!("Update check error: {}", e);
-                    }
-                    updater::UpdateStatus::NoUpdate => {}
-                }
-                self.pending_update_check = None;
-            }
-        } else if self.available_update.is_none()
-            && !self.update_ready_to_restart
-            && self.last_update_check.elapsed() >= std::time::Duration::from_secs(60)
-        {
-            self.pending_update_check = updater::check_for_update();
-        }
-
-        // Poll update apply
-        if let Some(rx) = &self.pending_update_apply {
-            if let Ok(status) = rx.try_recv() {
-                match status {
-                    updater::ApplyStatus::Success => {
-                        let has_unsaved = self.history.committed_hash() != self.last_saved_hash;
-                        if has_unsaved {
-                            self.update_ready_to_restart = true;
-                        } else {
-                            restart_app();
-                        }
-                    }
-                    updater::ApplyStatus::Error(e) => {
-                        self.update_error = Some(e);
-                    }
-                }
-                self.pending_update_apply = None;
-            }
+        // Poll auto-update check and installer
+        let has_unsaved = self.history.committed_hash() != self.last_saved_hash
+            || self.note_vault.has_unsaved()
+            || self.pending_file_op.is_some();
+        if self.updater.poll(has_unsaved) {
+            self.finish_and_restart();
         }
     }
 
@@ -1427,44 +1510,7 @@ impl DungeonApp {
         }
 
         // Drive file picker dialog
-        if self.drive_file_list.is_some() {
-            let mut close_dialog = false;
-            let mut open_file_id = None;
-            egui::Window::new("Open from Drive")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    let files = self.drive_file_list.as_ref().unwrap();
-                    if files.is_empty() {
-                        ui.label("No campaigns found in Drive.");
-                    } else {
-                        for file in files {
-                            if ui.button(&file.name).clicked() {
-                                open_file_id = Some(file.id.clone());
-                            }
-                        }
-                    }
-                    ui.separator();
-                    if ui.button("Cancel").clicked() {
-                        close_dialog = true;
-                    }
-                });
-            if let Some(file_id) = open_file_id {
-                self.drive_file_list = None;
-                let state = self.cloud_sync.clone();
-                let rx = crate::io::cloud_sync::open_from_drive_async(state, file_id);
-                let (tx2, rx2) = std::sync::mpsc::channel();
-                std::thread::spawn(move || {
-                    if let Ok((result, new_state)) = rx.recv() {
-                        let _ = tx2.send(CloudSyncOp::Opened(result, new_state));
-                    }
-                });
-                self.pending_cloud_op = Some(rx2);
-            } else if close_dialog {
-                self.drive_file_list = None;
-            }
-        }
+        self.cloud.draw_drive_picker(ctx);
     }
 
     /// Global shortcuts: undo/redo, save, and the annotation (F7), notes (F9) and help (F8) toggles.
@@ -1496,6 +1542,7 @@ impl DungeonApp {
                 self.sync_session();
                 self.sync_party_from_dungeon();
                 self.sync_dungeon_to_campaign();
+                self.pending_save_hash = Some(self.history.committed_hash());
                 self.pending_file_op = Some(
                     crate::io::save_load::save_campaign_async(&self.campaign),
                 );
@@ -1531,23 +1578,7 @@ impl DungeonApp {
             egui::menu::bar(ui, |ui| {
                 ui.menu_button("File", |ui| {
                     if ui.button("New").clicked() {
-                        self.campaign = Campaign::default();
-                        self.dungeon = self.campaign.active_dungeon().clone();
-                        self.graph_state = GraphEditorState::default();
-                        self.spatial_state = SpatialViewState::default();
-                        self.decor_state = DecorViewState::default();
-                        self.styled_state = StyledViewState::default();
-                        self.hex_state = HexViewState::default();
-                        self.presenting = false;
-                        self.presentation = None;
-                        self.player_map_index = None;
-                        self.player_dungeon = None;
-                        self.player_presentation = None;
-                        self.history.reset(&self.dungeon);
-                        self.current_file = None;
-                        self.note_vault.reset();
-                        self.notes_state = crate::ui::notes_panel::NotesPanelState::default();
-                        self.last_saved_hash = 0;
+                        self.reset_to_new_campaign(None);
                         ui.close_menu();
                     }
                     if ui.button("Open...").clicked() {
@@ -1558,14 +1589,13 @@ impl DungeonApp {
                     }
                     if ui.button("Save  Ctrl+S").clicked() {
                         if self.pending_file_op.is_none() {
-                            self.sync_session();
-                            self.sync_party_from_dungeon();
-                            self.sync_dungeon_to_campaign();
-                            if let Some(path) = &self.current_file {
-                                self.pending_file_op = Some(
-                                    crate::io::save_load::save_campaign_to_path(&self.campaign, path.clone()),
-                                );
+                            if self.current_file.is_some() {
+                                let _ = self.save_to_current_file();
                             } else {
+                                self.sync_session();
+                                self.sync_party_from_dungeon();
+                                self.sync_dungeon_to_campaign();
+                                self.pending_save_hash = Some(self.history.committed_hash());
                                 self.pending_file_op = Some(
                                     crate::io::save_load::save_campaign_async(&self.campaign),
                                 );
@@ -1578,98 +1608,25 @@ impl DungeonApp {
                             self.sync_session();
                             self.sync_party_from_dungeon();
                             self.sync_dungeon_to_campaign();
+                            self.pending_save_hash = Some(self.history.committed_hash());
                             self.pending_file_op = Some(crate::io::save_load::save_campaign_async(&self.campaign));
                         }
                         ui.close_menu();
                     }
                     // Cloud sync section
-                    if crate::io::cloud_sync::is_available() {
-                        ui.separator();
-                        if self.cloud_sync.is_logged_in() {
-                            ui.checkbox(&mut self.cloud_sync_enabled, "Cloud Sync");
-                            if self.pending_cloud_op.is_none() {
-                                if ui.button("Open from Drive...").clicked() {
-                                    let state = self.cloud_sync.clone();
-                                    let rx = crate::io::cloud_sync::list_drive_files_async(state);
-                                    let (tx2, rx2) = std::sync::mpsc::channel();
-                                    std::thread::spawn(move || {
-                                        if let Ok((result, new_state)) = rx.recv() {
-                                            let _ = tx2.send(CloudSyncOp::FileList(result, new_state));
-                                        }
-                                    });
-                                    self.pending_cloud_op = Some(rx2);
-                                    ui.close_menu();
-                                }
-                                if self.cloud_sync_enabled && self.cloud_sync.drive_file_id.is_some() {
-                                    if ui.button("Pull from Drive").clicked() {
-                                        let state = self.cloud_sync.clone();
-                                        let version = self.campaign.version;
-                                        let rx = crate::io::cloud_sync::sync_pull_async(state, version);
-                                        let (tx2, rx2) = std::sync::mpsc::channel();
-                                        std::thread::spawn(move || {
-                                            if let Ok((result, new_state)) = rx.recv() {
-                                                let _ = tx2.send(CloudSyncOp::SyncDone(result, new_state));
-                                            }
-                                        });
-                                        self.pending_cloud_op = Some(rx2);
-                                        ui.close_menu();
-                                    }
-                                }
-                                if ui.button("Logout").clicked() {
-                                    self.cloud_sync.logout();
-                                    self.cloud_sync_enabled = false;
-                                    self.cloud_status = Some("Logged out".into());
-                                    ui.close_menu();
-                                }
-                            }
-                        } else if self.pending_cloud_op.is_none() {
-                            if ui.button("Login to Google Drive").clicked() {
-                                let rx = crate::io::cloud_sync::login_async();
-                                let (tx2, rx2) = std::sync::mpsc::channel();
-                                std::thread::spawn(move || {
-                                    if let Ok(result) = rx.recv() {
-                                        let _ = tx2.send(CloudSyncOp::Login(result));
-                                    }
-                                });
-                                self.pending_cloud_op = Some(rx2);
-                                ui.close_menu();
-                            }
-                        } else {
-                            ui.label("Working...");
-                        }
-                    }
+                    self.cloud.draw_file_menu(ui, self.campaign.version);
                 });
                 ui.menu_button("Edit", |ui| {
                     if ui.add_enabled(self.history.can_undo(), egui::Button::new("Undo  Ctrl+Z")).clicked() {
-                        self.history.undo(&mut self.dungeon);
-                        self.graph_state.room_positions.clear();
-                        self.graph_state.selection = Default::default();
-                        self.graph_state.drag_state = crate::ui::graph_editor::DragState::None;
-                        self.spatial_state.selected_room = None;
-                        self.spatial_state.selected_corridor = None;
-                        self.spatial_state.selected_waypoint = None;
-                        self.spatial_state.selected_group = None;
-                        self.spatial_state.selected_section = None;
-                        self.decor_state.selected_room = None;
-                        self.decor_state.selected_decor = None;
-                        self.hex_state.clear_selection();
-                        self.last_graph_snapshot = self.graph_hash();
+                        if self.history.undo(&mut self.dungeon) {
+                            self.after_history_restore(ui.ctx());
+                        }
                         ui.close_menu();
                     }
                     if ui.add_enabled(self.history.can_redo(), egui::Button::new("Redo  Ctrl+Y")).clicked() {
-                        self.history.redo(&mut self.dungeon);
-                        self.graph_state.room_positions.clear();
-                        self.graph_state.selection = Default::default();
-                        self.graph_state.drag_state = crate::ui::graph_editor::DragState::None;
-                        self.spatial_state.selected_room = None;
-                        self.spatial_state.selected_corridor = None;
-                        self.spatial_state.selected_waypoint = None;
-                        self.spatial_state.selected_group = None;
-                        self.spatial_state.selected_section = None;
-                        self.decor_state.selected_room = None;
-                        self.decor_state.selected_decor = None;
-                        self.hex_state.clear_selection();
-                        self.last_graph_snapshot = self.graph_hash();
+                        if self.history.redo(&mut self.dungeon) {
+                            self.after_history_restore(ui.ctx());
+                        }
                         ui.close_menu();
                     }
                 });
@@ -1723,7 +1680,7 @@ impl DungeonApp {
                         self.switch_to_map(idx);
                     }
                 });
-                self.claude_menu(ui);
+                self.agent_menu(ui);
 
                 ui.separator();
 
@@ -1734,9 +1691,8 @@ impl DungeonApp {
                         self.player_viewport_open = false;
                         self.player_viewport_initialized = false;
                         crate::ui::window_dock::WindowDock::close_presentation_windows(ui.ctx());
-                        self.player_map_index = None;
+                        self.player_map_id = None;
                         self.player_dungeon = None;
-                        self.player_presentation = None;
                         if let Some(server) = &mut self.server {
                             server.stop();
                         }
@@ -1800,8 +1756,9 @@ impl DungeonApp {
     /// Whether the map at `i` belongs in the top bar's lists: not a battle map,
     /// unless it's the open one or the one the players are looking at.
     fn listed_in_top_bar(&self, i: usize, battle_maps: &std::collections::HashSet<String>) -> bool {
-        let player = self.presenting && self.player_map_index == Some(i);
-        i == self.campaign.active_map || player || !battle_maps.contains(&self.campaign.maps[i].id)
+        let map_id = &self.campaign.maps[i].id;
+        let player = self.presenting && self.player_map_id.as_deref() == Some(map_id.as_str());
+        i == self.campaign.active_map || player || !battle_maps.contains(map_id)
     }
 
     /// The map tab strip, when the campaign has several maps (battle maps aside).
@@ -1813,14 +1770,12 @@ impl DungeonApp {
             let mut push_to_players = false;
             egui::TopBottomPanel::top("map_tabs").show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let player_idx = self.player_map_index.unwrap_or(self.campaign.active_map);
+                    let player_id = self.player_map_id.as_deref().unwrap_or(&self.dungeon.id);
                     for &i in &listed {
                         let map = &self.campaign.maps[i];
                         let is_active = i == self.campaign.active_map;
-                        let is_player = self.presenting && i == player_idx;
-                        let label = if is_player && !is_active {
-                            format!("{} [player]", map.name)
-                        } else if is_player {
+                        let is_player = self.presenting && map.id == player_id;
+                        let label = if is_player {
                             format!("{} [player]", map.name)
                         } else {
                             map.name.clone()
@@ -1831,8 +1786,8 @@ impl DungeonApp {
                     }
                     if self.presenting {
                         ui.separator();
-                        let dm_is_player = self.player_map_index.is_none()
-                            || self.player_map_index == Some(self.campaign.active_map);
+                        let dm_is_player = self.player_map_id.is_none()
+                            || self.player_map_id.as_deref() == Some(self.dungeon.id.as_str());
                         if !dm_is_player {
                             if ui.button("Show to Players").clicked() {
                                 push_to_players = true;
@@ -1843,9 +1798,9 @@ impl DungeonApp {
             });
             if push_to_players {
                 // Push current DM map to player view
-                self.player_map_index = Some(self.campaign.active_map);
+                self.player_map_id = Some(self.dungeon.id.clone());
                 self.player_dungeon = Some(self.dungeon.clone());
-                self.player_presentation = self.presentation.clone();
+                self.last_server_push_hash = 0;
             }
             if let Some(idx) = switch_to {
                 self.change_map(idx);
@@ -1858,32 +1813,35 @@ impl DungeonApp {
         self.sync_party_from_dungeon();
         self.sync_dungeon_to_campaign();
         let idx = self.campaign.active_map;
+        let removed_id = self.dungeon.id.clone();
+        self.parked_presentations.remove(&removed_id);
+        if self.player_map_id.as_deref() == Some(removed_id.as_str()) {
+            self.player_map_id = None;
+            self.player_dungeon = None;
+            self.last_server_push_hash = 0;
+        }
         self.campaign.remove_map(idx);
         self.load_dungeon_from_campaign();
-        self.graph_state = GraphEditorState::default();
-        self.spatial_state = SpatialViewState::default();
-        self.decor_state = DecorViewState::default();
-        self.styled_state = StyledViewState::default();
-        self.hex_state = HexViewState::default();
+        self.reset_editor_views();
         self.presenting = false;
-        self.presentation = None;
+        self.presentation = self.parked_presentations.remove(&self.dungeon.id);
         self.last_graph_snapshot = self.graph_hash();
         self.history.reset(&self.dungeon);
     }
 
     /// Add an empty map to the campaign and open it (ending any presentation).
     fn create_map(&mut self, map: Dungeon) {
+        self.sync_session();
         self.sync_party_from_dungeon();
         self.sync_dungeon_to_campaign();
+        if let Some(p) = self.presentation.take() {
+            self.parked_presentations.insert(self.dungeon.id.clone(), p);
+        }
         self.campaign.maps.push(map);
         let new_idx = self.campaign.maps.len() - 1;
         self.campaign.switch_map(new_idx);
         self.load_dungeon_from_campaign();
-        self.graph_state = GraphEditorState::default();
-        self.spatial_state = SpatialViewState::default();
-        self.decor_state = DecorViewState::default();
-        self.styled_state = StyledViewState::default();
-        self.hex_state = HexViewState::default();
+        self.reset_editor_views();
         self.presenting = false;
         self.presentation = None;
         self.last_graph_snapshot = self.graph_hash();
@@ -1967,17 +1925,20 @@ impl DungeonApp {
     /// the map they were on until it's pushed to them.
     fn change_map(&mut self, idx: usize) {
         if self.presenting {
-            // During presentation, switching DM map doesn't affect player view
-            // If player was following DM, freeze it on the old map first
-            if self.player_map_index.is_none() {
-                self.player_map_index = Some(self.campaign.active_map);
+            // During presentation, switching DM map doesn't affect player view.
+            // If players are viewing the current DM map, snapshot its latest state first.
+            if self.player_map_id.is_none()
+                || self.player_map_id.as_deref() == Some(self.dungeon.id.as_str())
+            {
+                self.player_map_id = Some(self.dungeon.id.clone());
                 self.player_dungeon = Some(self.dungeon.clone());
-                self.player_presentation = self.presentation.clone();
             }
             self.switch_to_map(idx);
-            // Re-enter presentation on new map
+            // Re-enter presentation on the new map, carrying on where it was left
             self.presenting = true;
-            self.presentation = Some(PresentationState::new_from_dungeon(&self.dungeon));
+            if self.presentation.is_none() {
+                self.presentation = Some(PresentationState::new_from_dungeon(&self.dungeon));
+            }
             if self.dungeon.layout.is_none() && !self.dungeon.graph.rooms.is_empty() {
                 self.solve_layout_full();
             }
@@ -2069,39 +2030,17 @@ impl DungeonApp {
             }
             ui.horizontal(|ui| {
                 let saved = self.history.committed_hash() == self.last_saved_hash;
-                let update_state = if self.update_ready_to_restart {
-                    crate::ui::status_bar::UpdateState::Applied
-                } else if self.pending_update_apply.is_some() {
-                    crate::ui::status_bar::UpdateState::Applying
-                } else if let Some(ref e) = self.update_error {
-                    crate::ui::status_bar::UpdateState::Error(e)
-                } else if let Some(ref info) = self.available_update {
-                    crate::ui::status_bar::UpdateState::Available(&info.version)
-                } else {
-                    crate::ui::status_bar::UpdateState::None
-                };
-                let cloud_state = if !self.cloud_sync_enabled || !self.cloud_sync.is_logged_in() {
-                    crate::ui::status_bar::CloudState::Disabled
-                } else if self.pending_cloud_op.is_some() {
-                    crate::ui::status_bar::CloudState::Syncing
-                } else if let Some(status) = &self.cloud_status {
-                    if status.contains("error") || status.contains("Error") || status.contains("failed") || status.contains("Failed") || status.contains("Conflict") {
-                        crate::ui::status_bar::CloudState::Error(status.as_str())
-                    } else {
-                        crate::ui::status_bar::CloudState::Synced
-                    }
-                } else {
-                    crate::ui::status_bar::CloudState::Synced
-                };
+                let update_state = self.updater.status_bar_state();
+                let cloud_state = self.cloud.status_bar_state();
                 let update_clicked = crate::ui::status_bar::status_bar(ui, &self.dungeon, zoom, saved, cloud_state, &self.stale_renders, update_state);
                 if update_clicked {
-                    self.show_update_dialog = true;
+                    self.updater.open_dialog();
                 }
-                if let Some((at, what)) = self.claude.activity.last() {
+                if let Some((at, what)) = self.mcp.activity.last() {
                     const SHOW_FOR: std::time::Duration = std::time::Duration::from_secs(10);
                     if at.elapsed() < SHOW_FOR {
                         ui.separator();
-                        ui.colored_label(egui::Color32::from_rgb(217, 119, 87), format!("Claude {}", what));
+                        ui.colored_label(egui::Color32::from_rgb(130, 195, 225), format!("Agent {}", what));
                         ui.ctx().request_repaint_after(SHOW_FOR - at.elapsed());
                     }
                 }
@@ -2122,50 +2061,6 @@ impl DungeonApp {
 
     /// Modal dialogs: update confirmation, layout-solver refusals and the post-update restart prompt.
     fn show_dialogs(&mut self, ctx: &egui::Context) {
-        // Update confirmation dialog
-        if self.show_update_dialog {
-            if let Some(info) = &self.available_update {
-                let mut open = true;
-                let version = info.version.clone();
-                let notes = info.release_notes.clone();
-                let download_url = info.download_url.clone();
-                let sig_url = info.sig_url.clone();
-                egui::Window::new(format!("Update to v{}", version))
-                    .id(egui::Id::new("update_dialog"))
-                    .open(&mut open)
-                    .collapsible(false)
-                    .default_size([400.0, 300.0])
-                    .show(ctx, |ui| {
-                        ui.label(format!("A new version is available: v{}", version));
-                        ui.label(format!("Current version: v{}", env!("CARGO_PKG_VERSION")));
-                        if !notes.is_empty() {
-                            ui.add_space(8.0);
-                            ui.label("Release notes:");
-                            egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
-                                ui.label(&notes);
-                            });
-                        }
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            if ui.button("Update Now").clicked() {
-                                self.pending_update_apply = Some(
-                                    updater::download_and_apply(download_url.clone(), sig_url.clone())
-                                );
-                                self.show_update_dialog = false;
-                            }
-                            if ui.button("Later").clicked() {
-                                self.show_update_dialog = false;
-                            }
-                        });
-                    });
-                if !open {
-                    self.show_update_dialog = false;
-                }
-            } else {
-                self.show_update_dialog = false;
-            }
-        }
-
         // Layout solver refused to run (e.g. a containment cycle)
         if let Some(err) = self.layout_error.clone() {
             let mut open = true;
@@ -2188,38 +2083,36 @@ impl DungeonApp {
             }
         }
 
-        // Update restart dialog (shown when update applied but unsaved changes exist)
-        if self.update_ready_to_restart {
-            egui::Window::new("Update Ready")
-                .id(egui::Id::new("update_restart_dialog"))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label("An update has been installed. You have unsaved changes.");
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Save and Restart").clicked() {
-                            self.sync_session();
-                            self.sync_party_from_dungeon();
-                            self.sync_dungeon_to_campaign();
-                            if let Some(path) = &self.current_file {
-                                self.pending_file_op = Some(
-                                    crate::io::save_load::save_campaign_to_path(&self.campaign, path.clone()),
-                                );
-                            } else {
-                                self.pending_file_op = Some(
-                                    crate::io::save_load::save_campaign_async(&self.campaign),
-                                );
-                            }
-                            // restart_app() will be called when the save completes
-                        }
-                        if ui.button("Restart Later").clicked() {
-                            self.update_ready_to_restart = false;
-                        }
-                    });
-                });
+        // Update confirmation & post-update restart prompt
+        if self.updater.draw_dialogs(ctx, self.pending_file_op.is_none()) {
+            if self.current_file.is_some() {
+                let _ = self.save_to_current_file();
+            } else {
+                self.sync_session();
+                self.sync_party_from_dungeon();
+                self.sync_dungeon_to_campaign();
+                self.pending_save_hash = Some(self.history.committed_hash());
+                self.pending_file_op = Some(
+                    crate::io::save_load::save_campaign_async(&self.campaign),
+                );
+            }
         }
+    }
+
+    /// Combats going on maps other than the open one, while presenting: each map's
+    /// index and its tab in the bottom bar (label, hover text).
+    fn background_combats(&self) -> Vec<(usize, (String, String))> {
+        if !self.presenting {
+            return Vec::new();
+        }
+        self.campaign.maps.iter().enumerate()
+            .filter(|&(i, _)| i != self.campaign.active_map)
+            .filter_map(|(i, m)| {
+                let tracker = self.parked_presentations.get(&m.id)?.combat_tracker.as_ref()?;
+                let label = format!("Combat: {} (round {})", m.name, tracker.round);
+                Some((i, (label, "A fight still going on there: open that map and its combat tracker".to_string())))
+            })
+            .collect()
     }
 
     /// The combat log, minimized-window tabs and windows, the right sidebar and the notes drawer.
@@ -2267,8 +2160,18 @@ impl DungeonApp {
             }
         }
 
-        // Tab bar of minimized windows (above the combat log), then the windows themselves
-        crate::ui::window_dock::window_bar(ctx);
+        // Tab bar of minimized windows and of combats on other maps (above the
+        // combat log), then the windows themselves
+        let background_combats = self.background_combats();
+        let tabs: Vec<(String, String)> = background_combats.iter().map(|(_, tab)| tab.clone()).collect();
+        if let Some(i) = crate::ui::window_dock::window_bar(ctx, &tabs) {
+            if let Some(&(map_idx, _)) = background_combats.get(i) {
+                self.change_map(map_idx);
+            }
+        }
+        if std::mem::take(&mut self.reopen_combat_tracker) && self.presenting {
+            crate::ui::window_dock::WindowDock::open(ctx, crate::ui::window_dock::DockWindow::CombatTracker);
+        }
         self.draw_dock_windows(ctx);
 
         // Right sidebar
@@ -2600,9 +2503,8 @@ impl DungeonApp {
         let pointer_down = ctx.input(|i| i.pointer.any_down());
         self.history.track(&self.dungeon, pointer_down);
 
-        // Auto-save: after 10s since last save, arm the trigger, then save on
-        // the next committed state change (i.e. when the undo history records a
-        // new commit, meaning the user finished an action).
+        // Auto-save: after 10s with unsaved changes, arm the trigger and save as soon as
+        // the user is not mid-drag and no other file operation is running.
         const AUTOSAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
         let committed_hash = self.history.committed_hash();
         let has_unsaved = committed_hash != self.last_saved_hash;
@@ -2612,19 +2514,14 @@ impl DungeonApp {
         if self.autosave_due
             && self.current_file.is_some()
             && self.pending_file_op.is_none()
-            && committed_hash != self.last_autosave_hash
+            && !pointer_down
         {
-            self.sync_session();
-            self.sync_party_from_dungeon();
-            self.sync_dungeon_to_campaign();
-            let path = self.current_file.clone().unwrap();
-            self.pending_file_op = Some(
-                crate::io::save_load::save_campaign_to_path(&self.campaign, path),
-            );
-            self.last_autosave = std::time::Instant::now();
+            if has_unsaved {
+                let _ = self.save_to_current_file();
+                self.last_autosave = std::time::Instant::now();
+            }
             self.autosave_due = false;
         }
-        self.last_autosave_hash = committed_hash;
 
         // Push server update only when presentation state has changed
         if self.presenting && self.server.is_some() {
@@ -2634,21 +2531,13 @@ impl DungeonApp {
         // Player viewport (second window)
         if self.presenting && self.player_viewport_open {
             // Determine which dungeon/presentation to show players
-            let (player_dg, player_pres) = if self.player_map_index.is_some()
-                && self.player_map_index != Some(self.campaign.active_map)
-            {
-                // Player sees a different map than DM
-                (self.player_dungeon.as_ref(), self.player_presentation.as_ref())
-            } else {
-                // Player sees same map as DM
-                (Some(&self.dungeon), self.presentation.as_ref())
-            };
-            if let (Some(dungeon), Some(presentation)) = (player_dg, player_pres) {
+            let initialized = std::mem::replace(&mut self.player_viewport_initialized, true);
+            let mut view_state = std::mem::take(&mut self.player_view_state);
+            if let Some((dungeon, presentation)) = self.player_source() {
                 let mut builder = egui::ViewportBuilder::default()
                     .with_title("Dungeon Mapper - Player View");
-                if !self.player_viewport_initialized {
+                if !initialized {
                     builder = builder.with_inner_size([800.0, 600.0]);
-                    self.player_viewport_initialized = true;
                 }
                 ctx.show_viewport_immediate(
                     egui::ViewportId::from_hash_of("player_viewport"),
@@ -2658,12 +2547,13 @@ impl DungeonApp {
                             ctx,
                             dungeon,
                             presentation,
-                            &mut self.player_view_state,
+                            &mut view_state,
                             &self.monster_db,
                         );
                     },
                 );
             }
+            self.player_view_state = view_state;
         }
     }
     /// Pre-warm render caches for all views in the background.
@@ -2735,7 +2625,7 @@ impl DungeonApp {
     }
 }
 
-/// Dump unresolved annotations to a text file for external tools (e.g. Claude) to read.
+/// Dump unresolved annotations to a text file for external tools or agents to read.
 /// Written to `annotations.md` in the current working directory.
 fn dump_annotations_file(annotations: &[crate::model::Annotation], dungeon: &Dungeon) {
     use std::io::Write;
@@ -2787,4 +2677,49 @@ fn find_bestiary_dir() -> Option<std::path::PathBuf> {
             .unwrap_or_default(),
     ];
     candidates.into_iter().find(|p| p.is_dir())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_file_switching_saves_loads_and_protects_unsaved_changes() {
+        let dir = std::env::temp_dir().join(format!("dm-app-switch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_a = dir.join("campaign_a.dungeon");
+        let file_b = dir.join("campaign_b.dungeon");
+
+        let mut app = DungeonApp::default();
+        app.campaign.name = "Campaign A".into();
+        app.dungeon.graph.add_room(crate::model::Room::new("Entry Hall".into()));
+        app.save_campaign_sync(Some(file_a.clone())).unwrap();
+        assert_eq!(app.current_file.as_deref(), Some(std::fs::canonicalize(&file_a).unwrap().as_path()));
+
+        // Start a second campaign and save it as Campaign B
+        app.new_campaign_checked(Some("Campaign B".into()), false).unwrap();
+        assert_eq!(app.campaign.name, "Campaign B");
+        assert!(app.current_file.is_none());
+        app.dungeon.graph.add_room(crate::model::Room::new("Throne Room".into()));
+        app.save_campaign_sync(Some(file_b.clone())).unwrap();
+
+        // Make an unsaved edit to Campaign B; opening Campaign A without discard_unsaved must refuse
+        app.dungeon.graph.add_room(crate::model::Room::new("Secret Vault".into()));
+        let err = app.open_campaign_file_sync(file_a.clone(), false).unwrap_err();
+        assert!(err.contains("unsaved changes"), "unexpected error: {}", err);
+
+        // Passing discard_unsaved=true switches cleanly to Campaign A
+        app.open_campaign_file_sync(file_a.clone(), true).unwrap();
+        assert_eq!(app.campaign.name, "Campaign A");
+        assert_eq!(app.dungeon.graph.rooms.len(), 1);
+        assert_eq!(app.dungeon.graph.rooms[0].label, "Entry Hall");
+
+        // Switching back to Campaign B (no unsaved changes) succeeds without discard_unsaved
+        app.open_campaign_file_sync(file_b.clone(), false).unwrap();
+        assert_eq!(app.campaign.name, "Campaign B");
+        assert_eq!(app.dungeon.graph.rooms.len(), 1);
+        assert_eq!(app.dungeon.graph.rooms[0].label, "Throne Room");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

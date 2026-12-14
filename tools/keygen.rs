@@ -83,7 +83,18 @@ fn main() {
         let secret_hex = hex_encode(signing_key.as_bytes());
         let public_hex = hex_encode(verifying_key.as_bytes());
 
-        std::fs::write("signing-key.secret", &secret_hex).expect("Cannot write signing-key.secret");
+        {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open("signing-key.secret").expect("Cannot write signing-key.secret");
+            f.write_all(secret_hex.as_bytes()).expect("Cannot write signing-key.secret");
+        }
         eprintln!("Secret key written to: signing-key.secret");
         eprintln!("Public key (set as GitHub secret UPDATE_PUBLIC_KEY):");
         println!("{}", public_hex);

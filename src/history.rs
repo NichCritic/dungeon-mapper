@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::model::Dungeon;
@@ -6,7 +7,7 @@ const MAX_UNDO_ENTRIES: usize = 200;
 const COALESCE_WINDOW: Duration = Duration::from_millis(500);
 
 pub struct UndoHistory {
-    undo_stack: Vec<Dungeon>,
+    undo_stack: VecDeque<Dungeon>,
     redo_stack: Vec<Dungeon>,
     /// The last committed state (what we'd push to undo stack on the next change).
     committed: Dungeon,
@@ -25,7 +26,7 @@ impl UndoHistory {
     pub fn new(initial: &Dungeon) -> Self {
         let hash = Self::hash_dungeon(initial);
         Self {
-            undo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             committed: initial.clone(),
             committed_hash: hash,
@@ -94,18 +95,18 @@ impl UndoHistory {
     /// Commit the current pending changes: push old committed state to undo stack,
     /// update committed to the new state.
     fn commit(&mut self, dungeon: &Dungeon, hash: u64) {
-        self.undo_stack.push(self.committed.clone());
+        let old = std::mem::replace(&mut self.committed, dungeon.clone());
+        self.undo_stack.push_back(old);
         if self.undo_stack.len() > MAX_UNDO_ENTRIES {
-            self.undo_stack.remove(0);
+            self.undo_stack.pop_front();
         }
-        self.committed = dungeon.clone();
         self.committed_hash = hash;
         self.redo_stack.clear();
         self.pending_change = false;
     }
 
     /// End the current undo step now if the map has changed since the last one,
-    /// instead of waiting for edits to settle. Used after each change Claude makes,
+    /// instead of waiting for edits to settle. Used after each change an MCP agent makes,
     /// so each one undoes on its own.
     pub fn checkpoint(&mut self, dungeon: &Dungeon) {
         let hash = Self::hash_dungeon(dungeon);
@@ -131,9 +132,9 @@ impl UndoHistory {
         }
 
         // Normal undo: pop from undo stack.
-        if let Some(prev) = self.undo_stack.pop() {
-            self.redo_stack.push(self.committed.clone());
-            self.committed = prev.clone();
+        if let Some(prev) = self.undo_stack.pop_back() {
+            let old = std::mem::replace(&mut self.committed, prev.clone());
+            self.redo_stack.push(old);
             self.committed_hash = Self::hash_dungeon(&prev);
             self.prev_frame_hash = self.committed_hash;
             *dungeon = prev;
@@ -147,9 +148,16 @@ impl UndoHistory {
 
     /// Redo the last undone change. Returns true if state was restored.
     pub fn redo(&mut self, dungeon: &mut Dungeon) -> bool {
+        // Don't silently discard uncommitted edits sitting in the coalesce window
+        if Self::hash_dungeon(dungeon) != self.committed_hash {
+            return false;
+        }
         if let Some(next) = self.redo_stack.pop() {
-            self.undo_stack.push(self.committed.clone());
-            self.committed = next.clone();
+            let old = std::mem::replace(&mut self.committed, next.clone());
+            self.undo_stack.push_back(old);
+            if self.undo_stack.len() > MAX_UNDO_ENTRIES {
+                self.undo_stack.pop_front();
+            }
             self.committed_hash = Self::hash_dungeon(&next);
             self.prev_frame_hash = self.committed_hash;
             *dungeon = next;
@@ -197,11 +205,21 @@ impl UndoHistory {
 
     fn hash_dungeon(dungeon: &Dungeon) -> u64 {
         use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let bytes = serde_json::to_vec(dungeon).unwrap_or_default();
-        let mut hasher = DefaultHasher::new();
-        bytes.hash(&mut hasher);
-        hasher.finish()
+        use std::hash::Hasher;
+        use std::io::Write;
+        struct HashWriter(DefaultHasher);
+        impl Write for HashWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.write(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = HashWriter(DefaultHasher::new());
+        let _ = serde_json::to_writer(&mut writer, dungeon);
+        writer.0.finish()
     }
 }
 

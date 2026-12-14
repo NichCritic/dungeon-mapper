@@ -405,33 +405,10 @@ fn awareness_tag_color(
     }
 }
 
-/// A monster's saving throw modifier: its proficient save if listed, else the raw ability modifier.
-fn monster_save_modifier(monster: &Monster, ability: &SaveAbility) -> i32 {
-    let (key, score) = match ability {
-        SaveAbility::Str => ("str", monster.str_score),
-        SaveAbility::Dex => ("dex", monster.dex_score),
-        SaveAbility::Con => ("con", monster.con_score),
-        SaveAbility::Int => ("int", monster.int_score),
-        SaveAbility::Wis => ("wis", monster.wis_score),
-        SaveAbility::Cha => ("cha", monster.cha_score),
-    };
-    monster.save.get(key)
-        .and_then(|s| s.trim_start_matches('+').parse::<i32>().ok())
-        .unwrap_or_else(|| (score as i32 - 10) / 2)
-}
-
-/// Map a parsed ability's save text ("DEX", "Dexterity", ...) onto a [`SaveAbility`].
-fn save_ability_from_str(text: &str) -> Option<SaveAbility> {
-    match text.to_ascii_uppercase().get(..3)? {
-        "STR" => Some(SaveAbility::Str),
-        "DEX" => Some(SaveAbility::Dex),
-        "CON" => Some(SaveAbility::Con),
-        "INT" => Some(SaveAbility::Int),
-        "WIS" => Some(SaveAbility::Wis),
-        "CHA" => Some(SaveAbility::Cha),
-        _ => None,
-    }
-}
+use crate::presentation::autobattle::{
+    apply_prep_initiative, apply_prep_to_tracker, monster_save_modifier, run_autobattles,
+    save_ability_from_str, CombatPrepData, CombatPrepMonster,
+};
 
 /// One creature in the mass saving throw dialog.
 #[derive(Clone)]
@@ -1056,26 +1033,7 @@ fn condition_popup(
 }
 
 
-/// Find the corridor under a grid position, returning the connection_id.
-/// The corridor covering a grid cell. `shapes` is [`crate::model::geometry::corridor_shapes`]
-/// for the layout (computed once by the caller, as this runs per cell).
-pub fn corridor_at_grid(layout: &SpatialLayout, shapes: &[Option<crate::model::geometry::CorridorShape>], gx: i32, gy: i32) -> Option<String> {
-    for (ci, corridor) in layout.corridors.iter().enumerate() {
-        if let Some(shape) = shapes.get(ci).and_then(Option::as_ref) {
-            if shape.contains((gx as f32 + 0.5, gy as f32 + 0.5)) {
-                return Some(corridor.connection_id.clone());
-            }
-            continue;
-        }
-        for (min_gx, min_gy, max_gx, max_gy) in corridor.run_boxes() {
-
-            if gx >= min_gx && gx < max_gx && gy >= min_gy && gy < max_gy {
-                return Some(corridor.connection_id.clone());
-            }
-        }
-    }
-    None
-}
+use crate::model::layout_ops::corridor_at_grid;
 
 /// Find the topmost rendered room under a grid position, returning the room_id.
 fn room_at_grid(layout: &SpatialLayout, graph: &DungeonGraph, gx: i32, gy: i32) -> Option<String> {
@@ -1393,7 +1351,7 @@ pub fn presentation_view(
     }
 
     // Delete key removes selected AoE
-    if view_state.selected_aoe.is_some() {
+    if view_state.selected_aoe.is_some() && !ui.ctx().wants_keyboard_input() {
         if ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) {
             if let Some(idx) = view_state.selected_aoe.take() {
                 if idx < dungeon.aoe_markers.len() {
@@ -1627,125 +1585,8 @@ fn zoom_for_one_inch_square(ctx: &egui::Context, screen_diagonal_inches: f32) ->
     // Points per physical inch
     let points_per_inch = screen_width_points / physical_width_inches;
     // We want GRID_PX * zoom = points_per_inch
-    points_per_inch / GRID_PX
-}
-
-/// Sidebar for the presentation view (DM controls).
-/// After a tick, apply hazards and run FFA battles in rooms with multiple encounters.
-fn run_autobattles(
-    presentation: &mut PresentationState,
-    dungeon: &mut Dungeon,
-    monster_db: &MonsterDatabase,
-    combat_stats_cache: &mut CombatStatsCache,
-) {
-    use rand::Rng;
-
-    // Group living encounters by current room
-    let mut rooms: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
-    for (i, enc) in dungeon.encounters.iter().enumerate() {
-        if presentation.defeated_encounters.contains(&enc.id) { continue; }
-        let room_id = presentation.encounter_room(enc).to_string();
-        rooms.entry(room_id).or_default().push(i);
-    }
-
-    for (_room_id, enc_indices) in &rooms {
-        // Separate hazards from combatant encounters
-        let hazard_indices: Vec<usize> = enc_indices.iter().copied()
-            .filter(|&i| dungeon.encounters[i].is_hazard())
-            .collect();
-        let combat_indices: Vec<usize> = enc_indices.iter().copied()
-            .filter(|&i| !dungeon.encounters[i].is_hazard())
-            .collect();
-
-        // Apply hazards to all non-hazard encounters in the room
-        if !hazard_indices.is_empty() && !combat_indices.is_empty() {
-            let mut rng = rand::thread_rng();
-            for &haz_idx in &hazard_indices {
-                let hazard = match &dungeon.encounters[haz_idx].hazard {
-                    Some(h) => h.clone(),
-                    None => continue,
-                };
-                for &enc_idx in &combat_indices {
-                    let enc = &dungeon.encounters[enc_idx];
-                    // Resolve each monster to get ability scores for saves
-                    let mut total_kills = 0;
-                    let mut total_monsters = 0u32;
-                    for em in &enc.monsters {
-                        let monster = crate::presentation::combat_tracker::resolve_monster(&em.monster_ref, monster_db, &dungeon.custom_monsters);
-                        let Some(monster) = monster else { continue };
-                        let save_mod = monster_save_modifier(monster, &hazard.save_ability);
-                        let hp = combat_stats_cache.get_or_parse(monster).max_hp;
-                        for _ in 0..em.count {
-                            total_monsters += 1;
-                            let saved = if let Some(dc) = hazard.save_dc {
-                                let save_roll = rng.gen_range(1..=20) + save_mod as i32;
-                                save_roll >= dc as i32
-                            } else {
-                                false
-                            };
-                            if !saved && !hazard.damage.is_empty() {
-                                let dmg = crate::presentation::dice::roll_dice_expr(&hazard.damage);
-                                if dmg >= hp {
-                                    total_kills += 1;
-                                }
-                            }
-                        }
-                    }
-                    if total_kills >= total_monsters as usize && total_monsters > 0 {
-                        presentation.defeated_encounters.insert(enc.id.clone());
-                    }
-                }
-            }
-        }
-
-        // Run FFA between surviving non-hazard encounters
-        let live_combat: Vec<usize> = combat_indices.iter().copied()
-            .filter(|i| !presentation.defeated_encounters.contains(&dungeon.encounters[*i].id))
-            .collect();
-        if live_combat.len() < 2 { continue; }
-
-        let mut groups: Vec<Vec<combat_sim::SimCombatant>> = Vec::new();
-        let mut side_to_enc: Vec<usize> = Vec::new();
-        for (side, &enc_idx) in live_combat.iter().enumerate() {
-            let enc = &dungeon.encounters[enc_idx];
-            let combatants = combat_sim::build_combatants_from_encounter(
-                enc, monster_db, &dungeon.custom_monsters, combat_stats_cache, side,
-                Some(&dungeon.session.encounter_hp),
-            );
-            if !combatants.is_empty() {
-                groups.push(combatants);
-                side_to_enc.push(enc_idx);
-            }
-        }
-        if groups.len() < 2 { continue; }
-
-        let result = combat_sim::run_combat_ffa(&groups);
-
-        // Persist per-monster HP and mark wiped-out encounters as defeated
-        for (side, &enc_idx) in side_to_enc.iter().enumerate() {
-            let enc = &dungeon.encounters[enc_idx];
-            let side_results: Vec<&combat_sim::SimCombatantResult> = result.combatants.iter()
-                .filter(|c| c.side == side)
-                .collect();
-
-            // Map results back to monster indices/instances (same order as build_combatants_from_encounter)
-            let mut result_idx = 0;
-            for (m_idx, em) in enc.monsters.iter().enumerate() {
-                for instance in 0..em.count {
-                    if result_idx < side_results.len() {
-                        let key = format!("{}/{}/{}", enc.id, m_idx, instance);
-                        dungeon.session.encounter_hp.insert(key, side_results[result_idx].current_hp);
-                        result_idx += 1;
-                    }
-                }
-            }
-
-            let all_dead = side_results.iter().all(|c| c.current_hp <= 0);
-            if all_dead {
-                presentation.defeated_encounters.insert(enc.id.clone());
-            }
-        }
-    }
+    let zoom = points_per_inch / GRID_PX;
+    if zoom.is_finite() { zoom.clamp(0.05, 10.0) } else { 1.0 }
 }
 
 /// Reusable party editing/display section.
@@ -2542,7 +2383,7 @@ pub fn presentation_sidebar(
     ui.separator();
 
     // Which floor is in play: the DM canvas, player window and web image show only it
-    let floors = crate::ui::spatial_view::collect_floors(&dungeon.graph);
+    let floors = crate::model::layout_ops::collect_floors(&dungeon.graph);
     if floors.len() > 1 {
         ui.horizontal(|ui| {
             ui.label("Floor:");
@@ -2576,7 +2417,9 @@ pub fn presentation_sidebar(
                 fog::reveal_room(&room.id, presentation);
             }
             for edge in &dungeon.graph.connections {
-                fog::open_door(&edge.connection.id, presentation);
+                if edge.connection.connection_type != crate::model::ConnectionType::Secret {
+                    fog::open_door(&edge.connection.id, presentation);
+                }
             }
         }
         if ui.button("Hide All").clicked() {
@@ -3498,7 +3341,7 @@ fn combat_prep_window(
         );
         let (name, ac, max_hp, dex_mod) = if let Some(m) = monster {
             let stats = crate::model::combat_stats::parse_combat_stats(m);
-            (m.name.clone(), stats.ac.unwrap_or(10), stats.max_hp, (m.dex_score as i8 - 10) / 2)
+            (m.name.clone(), stats.ac.unwrap_or(10), stats.max_hp, crate::model::monster::Monster::modifier(m.dex_score))
         } else {
             ("?".to_string(), 10, 1, 0)
         };
@@ -3728,102 +3571,4 @@ fn combat_prep_window(
     ctx.memory_mut(|mem| {
         mem.data.insert_temp(prep_id, prep);
     });
-}
-
-/// Per-monster prep data for the combat prep window.
-#[derive(Clone, Debug, Default)]
-struct CombatPrepMonster {
-    initiative: Option<i32>,
-    hp: Option<i32>,
-    surprised: bool,
-    hidden: bool,
-    conditions: Vec<String>,
-}
-
-/// Prep data for all monsters in an encounter, keyed by "monsterIdx_instanceIdx".
-#[derive(Clone, Debug, Default)]
-struct CombatPrepData {
-    monsters: HashMap<String, CombatPrepMonster>,
-}
-
-use std::collections::HashMap;
-
-/// Apply surprise, hidden, and condition presets from prep data to a combat tracker.
-fn apply_prep_to_tracker(tracker: &mut CombatTracker, enc_id: &str, prep: &CombatPrepData) {
-    for (key, pm) in &prep.monsters {
-        // Parse key "mIdx_instance"
-        let parts: Vec<&str> = key.split('_').collect();
-        if parts.len() != 2 { continue; }
-        let m_idx: usize = parts[0].parse().unwrap_or(0);
-        let instance: usize = parts[1].parse().unwrap_or(0);
-        let mid = MonsterInstanceId {
-            encounter_id: enc_id.to_string(),
-            monster_index: m_idx,
-            instance,
-        };
-        if let Some(inst) = tracker.instances.get_mut(&mid) {
-            inst.surprised = pm.surprised;
-            inst.hidden = pm.hidden;
-            if let Some(hp) = pm.hp {
-                inst.current_hp = hp;
-            }
-            // Apply conditions
-            for (i, cond) in STANDARD_CONDITIONS.iter().enumerate() {
-                if i < inst.conditions.len() {
-                    inst.conditions[i] = pm.conditions.contains(&cond.to_string());
-                }
-            }
-        }
-    }
-}
-
-/// Apply pre-rolled initiative values from prep data onto tracker instances.
-/// Should be called before `roll_all_initiative`, which will skip these.
-fn apply_prep_initiative(tracker: &mut CombatTracker, enc_id: &str, prep: &CombatPrepData) {
-    for (key, pm) in &prep.monsters {
-        if let Some(init) = pm.initiative {
-            let parts: Vec<&str> = key.split('_').collect();
-            if parts.len() != 2 { continue; }
-            let m_idx: usize = parts[0].parse().unwrap_or(0);
-            let instance: usize = parts[1].parse().unwrap_or(0);
-            let mid = MonsterInstanceId {
-                encounter_id: enc_id.to_string(),
-                monster_index: m_idx,
-                instance,
-            };
-            if let Some(inst) = tracker.instances.get_mut(&mid) {
-                inst.initiative = Some(init);
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn monster_json(json: &str) -> Monster {
-        serde_json::from_str(json).expect("monster json")
-    }
-
-    #[test]
-    fn monster_save_modifier_prefers_proficient_save() {
-        let m = monster_json(r#"{"name":"Ogre","source":"T","con":16,"save":{"con":"+7"}}"#);
-        assert_eq!(monster_save_modifier(&m, &SaveAbility::Con), 7);
-    }
-
-    #[test]
-    fn monster_save_modifier_falls_back_to_ability_modifier() {
-        let m = monster_json(r#"{"name":"Ogre","source":"T","dex":8,"wis":15}"#);
-        assert_eq!(monster_save_modifier(&m, &SaveAbility::Dex), -1);
-        assert_eq!(monster_save_modifier(&m, &SaveAbility::Wis), 2);
-    }
-
-    #[test]
-    fn save_ability_from_str_accepts_short_and_long_forms() {
-        assert_eq!(save_ability_from_str("DEX"), Some(SaveAbility::Dex));
-        assert_eq!(save_ability_from_str("Wisdom"), Some(SaveAbility::Wis));
-        assert_eq!(save_ability_from_str(""), None);
-        assert_eq!(save_ability_from_str("XYZ"), None);
-    }
 }

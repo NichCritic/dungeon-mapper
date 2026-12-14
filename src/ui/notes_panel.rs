@@ -399,7 +399,10 @@ fn handle_action(vault: &mut NoteVault, state: &mut NotesPanelState, current: &s
             None => state.missing_link = Some(target),
         },
         NoteAction::OpenUrl(url) => {
-            let _ = open::that_detached(&url);
+            let lower = url.trim().to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:") {
+                let _ = open::that_detached(url.trim());
+            }
         }
         NoteAction::ToggleTask(line) => {
             if let Some(note) = vault.get(current) {

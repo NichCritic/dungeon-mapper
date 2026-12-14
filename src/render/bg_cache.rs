@@ -71,13 +71,17 @@ pub struct CacheSpec {
 }
 
 /// A render cache that builds on a background thread, showing a spinner while loading.
+/// At most one build thread runs per cache at a time; newer hashes coalesce in `queued`
+/// so dragging a slider never spawns an unbounded storm of worker threads.
 pub struct BackgroundRenderCache {
     /// Completed render commands.
     commands: Option<Vec<RenderCommand>>,
     /// Hash of inputs that produced the current commands.
     current_hash: u64,
-    /// Pending background render job.
+    /// Pending background render job (at most one active thread at a time).
     pending: Option<PendingRender>,
+    /// Latest superseded job waiting for the current thread to finish before launching.
+    queued: Option<QueuedRender>,
     /// Inputs whose render crashed: not retried (it would crash again) until they change.
     failed_hash: Option<u64>,
     /// Bumped whenever `commands` is replaced, so the replay cache knows to rebuild.
@@ -91,12 +95,19 @@ struct PendingRender {
     label: String,
 }
 
+struct QueuedRender {
+    hash: u64,
+    label: String,
+    build: Box<dyn FnOnce() -> Vec<RenderCommand> + Send + 'static>,
+}
+
 impl Default for BackgroundRenderCache {
     fn default() -> Self {
         Self {
             commands: None,
             current_hash: 0,
             pending: None,
+            queued: None,
             failed_hash: None,
             generation: 0,
             replay: ReplayCache::default(),
@@ -105,8 +116,27 @@ impl Default for BackgroundRenderCache {
 }
 
 impl BackgroundRenderCache {
+    fn start_or_queue(
+        &mut self,
+        hash: u64,
+        label: String,
+        build: Box<dyn FnOnce() -> Vec<RenderCommand> + Send + 'static>,
+    ) {
+        if self.pending.is_some() {
+            // Coalesce into a single pending-next slot instead of spawning another OS thread
+            self.queued = Some(QueuedRender { hash, label, build });
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let commands = build();
+            let _ = tx.send(commands);
+        });
+        self.pending = Some(PendingRender { rx, hash, label });
+    }
+
     /// Ensure the cache is up-to-date for the given hash.
-    /// If a rebuild is needed, spawns a background thread and returns false.
+    /// If a rebuild is needed, runs or queues a background build and returns false.
     /// Returns true if the cache is ready to use.
     pub fn ensure(
         &mut self,
@@ -117,37 +147,22 @@ impl BackgroundRenderCache {
         options: RenderOptions,
         label: &str,
     ) -> bool {
-        // Poll pending job
-        self.poll();
-
-        // Cache is current
-        if self.commands.is_some() && self.current_hash == hash {
-            return true;
-        }
-
-        // Already building for this hash, or its build crashed
-        if self.pending.as_ref().is_some_and(|p| p.hash == hash) || self.failed_hash == Some(hash) {
-            return false;
-        }
-
-        // Spawn background render
-        let (tx, rx) = mpsc::channel();
-        let graph = graph.clone();
-        let layout = layout.clone();
-        let theme = theme.clone();
-        std::thread::spawn(move || {
-            let mut recorder = RecordingRenderer::new();
-            crate::render::themed::render_themed(
-                &mut recorder,
-                &graph,
-                &layout,
-                &theme,
-                &options,
-            );
-            let _ = tx.send(recorder.commands);
-        });
-        self.pending = Some(PendingRender { rx, hash, label: label.to_string() });
-        false
+        self.ensure_with(hash, label, || {
+            let graph = graph.clone();
+            let layout = layout.clone();
+            let theme = theme.clone();
+            move || {
+                let mut recorder = RecordingRenderer::new();
+                crate::render::themed::render_themed(
+                    &mut recorder,
+                    &graph,
+                    &layout,
+                    &theme,
+                    &options,
+                );
+                recorder.commands
+            }
+        })
     }
 
     /// [`Self::ensure`] for a view's [`CacheSpec`].
@@ -174,17 +189,15 @@ impl BackgroundRenderCache {
             return true;
         }
 
-        if self.pending.as_ref().is_some_and(|p| p.hash == hash) || self.failed_hash == Some(hash) {
+        if self.pending.as_ref().is_some_and(|p| p.hash == hash)
+            || self.queued.as_ref().is_some_and(|q| q.hash == hash)
+            || self.failed_hash == Some(hash)
+        {
             return false;
         }
 
         let build = prepare();
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let commands = build();
-            let _ = tx.send(commands);
-        });
-        self.pending = Some(PendingRender { rx, hash, label: label.to_string() });
+        self.start_or_queue(hash, label.to_string(), Box::new(build));
         false
     }
 
@@ -204,12 +217,20 @@ impl BackgroundRenderCache {
                 self.pending = None;
                 self.commands = Some(commands);
                 self.generation += 1;
+                if let Some(next) = self.queued.take() {
+                    if next.hash != self.current_hash {
+                        self.start_or_queue(next.hash, next.label, next.build);
+                    }
+                }
             }
             // The build thread panicked: stop waiting on it rather than "loading" forever
             Err(mpsc::TryRecvError::Disconnected) => {
                 eprintln!("Background render '{}' failed", pending.label);
                 self.failed_hash = Some(pending.hash);
                 self.pending = None;
+                if let Some(next) = self.queued.take() {
+                    self.start_or_queue(next.hash, next.label, next.build);
+                }
             }
             Err(mpsc::TryRecvError::Empty) => {}
         }

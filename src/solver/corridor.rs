@@ -858,7 +858,7 @@ fn rotated_exits(rl: &RoomLayout, other: &RoomLayout, exit: Option<ExitPos>, w: 
     let mut order: Vec<usize> = (0..4).collect();
     order.sort_by(|&i, &j| {
         let d = |k: usize| { let n = rot(faces[k].1); -(n.0 * toward.0 + n.1 * toward.1) };
-        d(i).partial_cmp(&d(j)).unwrap()
+        d(i).total_cmp(&d(j))
     });
 
     let half = w as f32 / 2.0;

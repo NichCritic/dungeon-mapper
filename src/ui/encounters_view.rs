@@ -1063,7 +1063,7 @@ pub fn monster_browser_window(
                             }
 
                             // Double-click to add
-                            if ui.ctx().input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary)) && is_selected {
+                            if response.double_clicked() {
                                 if let Some(enc_idx) = target_enc {
                                     if enc_idx < dungeon.encounters.len() {
                                         dungeon.encounters[enc_idx].monsters.push(EncounterMonster {
@@ -1092,7 +1092,8 @@ pub fn monster_browser_window(
                             m.name,
                             m.source,
                         );
-                        if ui.selectable_label(is_selected, &label).clicked() {
+                        let row_resp = ui.selectable_label(is_selected, &label);
+                        if row_resp.clicked() {
                             ui.ctx().memory_mut(|mem| {
                                 mem.data.insert_temp(
                                     egui::Id::new("mb_selected"),
@@ -1104,7 +1105,7 @@ pub fn monster_browser_window(
                         }
 
                         // Double-click to add
-                        if ui.ctx().input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary)) && is_selected {
+                        if row_resp.double_clicked() {
                             if let Some(enc_idx) = target_enc {
                                 if enc_idx < dungeon.encounters.len() {
                                     dungeon.encounters[enc_idx].monsters.push(EncounterMonster {
@@ -1919,14 +1920,16 @@ fn resolve_monster_name(
             if let Some(cm) = custom.iter().find(|c| c.id == *id) {
                 format!("{} (custom)", cm.monster.name)
             } else {
-                format!("Custom [{}]", &id[..8.min(id.len())])
+                let short: String = id.chars().take(8).collect();
+                format!("Custom [{}]", short)
             }
         }
         MonsterRef::Merged { id } => {
             if let Some(cm) = custom.iter().find(|c| c.id == *id) {
                 format!("{} (merged)", cm.monster.name)
             } else {
-                format!("Merged [{}]", &id[..8.min(id.len())])
+                let short: String = id.chars().take(8).collect();
+                format!("Merged [{}]", short)
             }
         }
     }

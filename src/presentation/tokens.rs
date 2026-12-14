@@ -483,7 +483,9 @@ pub fn handle_token_drag(
 /// Remove the selected token if Delete/Backspace was pressed. Returns true if removed.
 pub fn delete_selected(ui: &egui::Ui, tokens: &mut Vec<MapToken>, selected: &mut Option<TokenKind>) -> bool {
     let Some(kind) = selected.as_ref() else { return false };
-    if !ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) {
+    if ui.ctx().wants_keyboard_input()
+        || !ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
+    {
         return false;
     }
     let before = tokens.len();

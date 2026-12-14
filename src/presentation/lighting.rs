@@ -210,14 +210,15 @@ pub fn light_map_key(dungeon: &Dungeon, presentation: &PresentationState, occ: &
     let mut h = std::collections::hash_map::DefaultHasher::new();
     los::occluder_hash_static(occ).hash(&mut h);
     dungeon.ambient_light.to_bits().hash(&mut h);
+    dungeon.feet_per_square.hash(&mut h);
     for l in &dungeon.all_lights() {
         l.hash_into(&mut h);
     }
     for t in &dungeon.tokens {
+        t.x.to_bits().hash(&mut h);
+        t.y.to_bits().hash(&mut h);
         if let TokenKind::Player(pid) = &t.kind {
             pid.hash(&mut h);
-            t.x.to_bits().hash(&mut h);
-            t.y.to_bits().hash(&mut h);
             if let Some(pc) = dungeon.party.iter().find(|p| p.id == *pid) {
                 pc.senses.darkvision_ft.hash(&mut h);
                 pc.senses.blindsight_ft.hash(&mut h);
@@ -322,7 +323,7 @@ pub fn compute_light_map(
         for &c in &floor {
             let visible = if let Some(rl) = layout.room_at_grid_ordered(&order, c.0, c.1) {
                 *visibility.room_visibility(&rl.room_id) == Visibility::Visible
-            } else if let Some(cid) = crate::ui::presentation_view::corridor_at_grid(layout, &shapes, c.0, c.1) {
+            } else if let Some(cid) = crate::model::layout_ops::corridor_at_grid(layout, &shapes, c.0, c.1) {
                 super::fog::corridor_visibility(&cid, visibility, &dungeon.graph) == Visibility::Visible
             } else {
                 false
@@ -419,8 +420,22 @@ pub fn render_light_overlay(painter: &egui::Painter, t: &ViewTransform, runs: &[
 
 /// Light rings (bright solid, dim dashed) and PC darkvision rings (dotted).
 pub fn render_vision_rings(painter: &egui::Painter, t: &ViewTransform, map: &LightMap) {
+    render_vision_rings_filtered(painter, t, map, |_| true);
+}
+
+/// Like [`render_vision_rings`], but only draws light rings whose center passes `show_light`
+/// (used in player view so lights inside hidden rooms are not leaked).
+pub fn render_vision_rings_filtered(
+    painter: &egui::Painter,
+    t: &ViewTransform,
+    map: &LightMap,
+    show_light: impl Fn(Pt) -> bool,
+) {
     let px = |p: Pt| t.world_to_screen(egui::pos2(p.0 * GRID_PX, p.1 * GRID_PX));
     for l in &map.lights {
+        if !show_light(l.center) {
+            continue;
+        }
         let c = px(l.center);
         let col = egui::Color32::from_rgba_unmultiplied(l.color[0], l.color[1], l.color[2], 150);
         if l.bright > 0.0 {
@@ -444,11 +459,11 @@ pub fn render_vision_rings(painter: &egui::Painter, t: &ViewTransform, map: &Lig
 }
 
 fn dashed_circle(painter: &egui::Painter, center: egui::Pos2, radius: f32, stroke: egui::Stroke, dash: f32) {
-    if radius <= 0.0 {
+    if radius <= 0.0 || !radius.is_finite() {
         return;
     }
     let circumference = std::f32::consts::TAU * radius;
-    let n = ((circumference / (dash * 2.0)).ceil() as usize).max(8);
+    let n = ((circumference / (dash * 2.0)).ceil() as usize).clamp(8, 256);
     for i in 0..n {
         let a0 = i as f32 / n as f32 * std::f32::consts::TAU;
         let a1 = (i as f32 + 0.5) / n as f32 * std::f32::consts::TAU;

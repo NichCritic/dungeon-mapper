@@ -343,7 +343,7 @@ pub fn hex_view(ui: &mut egui::Ui, dungeon: &mut Dungeon, state: &mut HexViewSta
     if state.tool != HexTool::Path {
         state.drawing_path.clear();
     }
-    let delete = response.hovered() && ui.input(|i| i.key_pressed(egui::Key::Delete));
+    let delete = response.hovered() && !ui.ctx().wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Delete));
     if delete && state.tool == HexTool::Select {
         if let Some(id) = state.selected_path.take() {
             map.paths.retain(|p| p.id != id);
@@ -946,6 +946,25 @@ fn hex_menu(ui: &mut egui::Ui, map: &mut HexMap, encounters: &[Encounter], state
     let battle_map = hex.battle_map.clone();
     ui.separator();
 
+    // Any hex's battle map, not just the party's: to set up a fight ahead of time
+    const STAY: &str = "The players stay on the hex map until you show them this one";
+    match battle_map {
+        Some(id) => {
+            if ui.button("Open battle map").on_hover_text(STAY).clicked() {
+                state.request = Some(HexRequest::OpenMap(id));
+                ui.close_menu();
+            }
+        }
+        None => {
+            if ui.button("New battle map").on_hover_text(format!("A new outdoor map for this hex, linked to it. {}", STAY)).clicked() {
+                state.selected = vec![c];
+                state.request = Some(HexRequest::CreateBattleMap);
+                ui.close_menu();
+            }
+        }
+    }
+    ui.separator();
+
     if map.party != Some(c) && ui.button("Move party here").clicked() {
         map.move_party(c);
         ui.close_menu();
@@ -996,13 +1015,6 @@ fn hex_menu(ui: &mut egui::Ui, map: &mut HexMap, encounters: &[Encounter], state
             }
         });
     }
-    if let Some(id) = battle_map {
-        ui.separator();
-        if ui.button("Open battle map").on_hover_text("The players stay on the hex map until you show them this one").clicked() {
-            state.request = Some(HexRequest::OpenMap(id));
-            ui.close_menu();
-        }
-    }
 }
 
 /// The DM's sidebar while presenting a hex map.
@@ -1030,7 +1042,7 @@ pub fn hex_presentation_sidebar(
     ui.weak(format!(
         "Double-click a hex or drag the banner to move the party; each hex is {} miles. \
          Hexes the party enters are explored, those round it observed (shaded lighter). \
-         Right-click a hex for a menu: move the party, observe from it, hide, observe or explore it, count its sheep.",
+         Right-click a hex for a menu: open or make its battle map, move the party, observe from it, hide, observe or explore it, count its sheep.",
         map.miles_per_hex
     ));
     ui.horizontal(|ui| {
@@ -1132,7 +1144,8 @@ pub fn player_hex_view(
     if show_sheep {
         draw_sheep(painter, map, &t, &dungeon.theme, |c| map.is_revealed(c));
     }
-    draw_party(painter, map, &t, map.party);
+    let shown_party = map.party.filter(|c| map.is_revealed(*c));
+    draw_party(painter, map, &t, shown_party);
 }
 
 /// The players' view of a hex map as a PNG, for the web view.
@@ -1157,7 +1170,7 @@ pub fn render_png(map: &HexMap, theme: &Theme, players: bool, (x0, y0, x1, y1): 
     r.offset_y = oy;
     crate::render::traits::MapRenderer::fill_rect(&mut r, ox, oy, w, h, theme.bg_color);
     crate::render::hex::render_hex_map(&mut r, map, theme, players);
-    if let Some(c) = map.party {
+    if let Some(c) = map.party.filter(|c| !players || map.is_revealed(*c)) {
         let (cx, cy) = map.orientation.center(c);
         let mut sink = crate::render::decor::MapRendererSink { renderer: &mut r };
         crate::render::hex::draw_party_token(&mut sink, cx + HEX_SIZE * 0.42, cy - HEX_SIZE * 0.36, HEX_SIZE * 0.22);

@@ -45,7 +45,7 @@ pub fn handle_pan_zoom(response: &egui::Response, view: &mut ViewState) {
     if response.hovered() {
         let scroll = response.ctx.input(|i| i.smooth_scroll_delta.y);
         if scroll != 0.0 {
-            let zoom_factor = 1.0 + scroll * 0.002;
+            let zoom_factor = (scroll * 0.002).exp();
             let new_zoom = (view.zoom * zoom_factor).clamp(0.1, 10.0);
 
             // Zoom toward the pointer position
@@ -74,7 +74,7 @@ pub fn draw_dashed_line(
 ) {
     let dir = to - from;
     let total_len = dir.length();
-    if total_len < 1.0 {
+    if total_len < 1.0 || dash_len + gap_len <= 0.0 {
         return;
     }
     let dir_norm = dir / total_len;
@@ -112,7 +112,7 @@ pub fn room_screen_outline(rl: &crate::model::RoomLayout, transform: &crate::uti
 
 /// "Floor: [All floors / Floor n]" for a map with more than one floor (nothing otherwise).
 pub fn floor_combo(ui: &mut egui::Ui, id: &str, graph: &crate::model::DungeonGraph, current: &mut Option<i32>) {
-    let floors = crate::ui::spatial_view::collect_floors(graph);
+    let floors = crate::model::layout_ops::collect_floors(graph);
     if floors.len() < 2 {
         return;
     }
@@ -177,7 +177,8 @@ pub fn paint_floor_ghosts(
     }
     for corridor in &layout.corridors {
         let Some(edge) = graph.connection_by_id(&corridor.connection_id) else { continue };
-        if graph.edge_floor_relation(edge, floor) != FloorRel::Below
+        if edge.connection.connection_type == crate::model::ConnectionType::Secret
+            || graph.edge_floor_relation(edge, floor) != FloorRel::Below
             || !(show_room(&edge.source_room_id) || show_room(&edge.target_room_id))
         {
             continue;
@@ -185,7 +186,7 @@ pub fn paint_floor_ghosts(
         for (min_x, min_y, max_x, max_y) in corridor.run_boxes() {
             let smin = transform.world_to_screen(egui::pos2(grid_to_world(min_x), grid_to_world(min_y)));
             let smax = transform.world_to_screen(egui::pos2(grid_to_world(max_x), grid_to_world(max_y)));
-            painter.rect_filled(egui::Rect::from_min_max(smin, smax), 0.0, ghost_fill);
+            painter.rect_filled(egui::Rect::from_two_pos(smin, smax), 0.0, ghost_fill);
         }
     }
 }
@@ -269,35 +270,51 @@ pub fn num_input_u32(ui: &mut egui::Ui, value: &mut u32, width: f32) -> bool {
 
 /// A small numeric text input for i32. Returns true if the value changed.
 pub fn num_input_i32(ui: &mut egui::Ui, value: &mut i32, width: f32) -> bool {
-    let mut text = value.to_string();
-    let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(width));
+    let id = ui.next_auto_id();
+    let buf_id = id.with("i32_buf");
+    let mut text = ui.ctx().data(|d| d.get_temp::<String>(buf_id))
+        .unwrap_or_else(|| value.to_string());
+    let response = ui.add(egui::TextEdit::singleline(&mut text).id(id).desired_width(width));
     select_all_on_focus(ui, &response, &text);
+    let mut changed = false;
     if response.changed() {
         let trimmed = text.trim();
-        if trimmed.is_empty() || trimmed == "-" {
-            *value = 0;
-            return true;
-        }
         if let Ok(v) = trimmed.parse::<i32>() {
             *value = v;
-            return true;
+            changed = true;
         }
     }
-    false
+    if response.has_focus() {
+        ui.ctx().data_mut(|d| d.insert_temp(buf_id, text));
+    } else {
+        ui.ctx().data_mut(|d| d.remove::<String>(buf_id));
+    }
+    changed
 }
 
 /// A small numeric text input for f32. Returns true if the value changed.
 pub fn num_input_f32(ui: &mut egui::Ui, value: &mut f32, width: f32) -> bool {
-    let mut text = format!("{:.1}", value);
-    let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(width));
+    let id = ui.next_auto_id();
+    let buf_id = id.with("f32_buf");
+    let mut text = ui.ctx().data(|d| d.get_temp::<String>(buf_id))
+        .unwrap_or_else(|| format!("{:.1}", value));
+    let response = ui.add(egui::TextEdit::singleline(&mut text).id(id).desired_width(width));
     select_all_on_focus(ui, &response, &text);
+    let mut changed = false;
     if response.changed() {
-        if let Ok(v) = text.parse::<f32>() {
-            *value = v;
-            return true;
+        if let Ok(v) = text.trim().parse::<f32>() {
+            if v.is_finite() {
+                *value = v;
+                changed = true;
+            }
         }
     }
-    false
+    if response.has_focus() {
+        ui.ctx().data_mut(|d| d.insert_temp(buf_id, text));
+    } else {
+        ui.ctx().data_mut(|d| d.remove::<String>(buf_id));
+    }
+    changed
 }
 
 /// A small numeric text input for u16. Returns true if the value changed.

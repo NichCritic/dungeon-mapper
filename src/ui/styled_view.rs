@@ -5,7 +5,7 @@ use crate::model::*;
 use crate::render::themed::RenderOptions;
 use crate::render::bg_cache::CacheSpec;
 use crate::ui::canvas_common::{handle_pan_zoom, truncate_to_fit, ViewState, COLOR_PLACEHOLDER_TEXT};
-use crate::ui::spatial_view::collect_floors;
+use crate::model::layout_ops::collect_floors;
 use crate::util::{ViewTransform, GRID_PX};
 
 use crate::render::bg_cache::BackgroundRenderCache;
@@ -303,12 +303,9 @@ pub fn styled_sidebar(ui: &mut egui::Ui, dungeon: &mut Dungeon, state: &mut Styl
                 egui::ComboBox::from_id_salt("styled_floor_select")
                     .selected_text(&label)
                     .show_ui(ui, |ui| {
-                        if ui.selectable_value(&mut state.current_floor, None, "All Floors").changed() {}
+                        ui.selectable_value(&mut state.current_floor, None, "All Floors");
                         for f in &floors {
-                            let mut val = Some(*f);
-                            if ui.selectable_value(&mut val, Some(*f), format!("Floor {}", f)).clicked() {
-                                state.current_floor = Some(*f);
-                            }
+                            ui.selectable_value(&mut state.current_floor, Some(*f), format!("Floor {}", f));
                         }
                     });
             }

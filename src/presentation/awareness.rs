@@ -89,7 +89,7 @@ fn get_monster_stealth_bonus(monster: &crate::model::monster::Monster) -> i32 {
             return n;
         }
     }
-    (monster.dex_score as i32 - 10) / 2
+    crate::model::monster::Monster::modifier(monster.dex_score) as i32
 }
 
 /// Get a monster's passive perception, from the `passive` field or WIS modifier.
@@ -97,7 +97,7 @@ fn get_monster_passive_perception(monster: &crate::model::monster::Monster) -> i
     if let Some(pp) = monster.passive {
         return pp as i32;
     }
-    let wis_mod = (monster.wis_score as i32 - 10) / 2;
+    let wis_mod = crate::model::monster::Monster::modifier(monster.wis_score) as i32;
     (10 + wis_mod).max(1)
 }
 

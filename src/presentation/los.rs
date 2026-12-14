@@ -509,7 +509,7 @@ pub fn merge_collinear_walls(walls: Vec<Segment>) -> Vec<Segment> {
     }
     for ((horizontal, coord_bits), mut ranges) in groups {
         let coord = f32::from_bits(coord_bits);
-        ranges.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut cur: Option<(f32, f32)> = None;
         for (lo, hi) in ranges {
             match cur {
@@ -534,7 +534,7 @@ fn push_wall_with_gaps(walls: &mut Vec<Segment>, a: Pt, b: Pt, gaps: &[(f32, f32
     let horizontal = (a.1 - b.1).abs() < 1e-6;
     let (lo, hi) = if horizontal { (a.0.min(b.0), a.0.max(b.0)) } else { (a.1.min(b.1), a.1.max(b.1)) };
     let mut gaps: Vec<(f32, f32)> = gaps.iter().map(|&(g0, g1)| (g0.max(lo), g1.min(hi))).filter(|(g0, g1)| g1 > g0).collect();
-    gaps.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
+    gaps.sort_by(|x, y| x.0.total_cmp(&y.0));
     let mut cur = lo;
     let mk = |s: f32, e: f32| if horizontal { Segment { a: (s, a.1), b: (e, a.1) } } else { Segment { a: (a.0, s), b: (a.0, e) } };
     for (g0, g1) in gaps {
@@ -559,7 +559,7 @@ fn cross2d(o: Pt, a: Pt, b: Pt) -> f32 {
 /// Convex hull, CCW (Andrew's monotone chain).
 pub fn convex_hull(points: &[Pt]) -> Vec<Pt> {
     let mut pts: Vec<Pt> = points.to_vec();
-    pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap().then(a.1.partial_cmp(&b.1).unwrap()));
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
     pts.dedup();
     if pts.len() <= 1 {
         return pts;
@@ -923,7 +923,7 @@ fn joint_separates(p: Pt, geo: &LineGeo<'_>, ac: Pt, tc: Pt) -> bool {
     if rays.len() < 2 {
         return false;
     }
-    rays.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    rays.sort_by(|a, b| a.total_cmp(b));
     let n = rays.len();
     let sector = |q: Pt| {
         let a = (q.1 - p.1).atan2(q.0 - p.0);

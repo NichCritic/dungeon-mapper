@@ -126,7 +126,8 @@ impl CombatLog {
         }
 
         // Find and roll all dice expressions in the description
-        let dice_re = Regex::new(r"(\d+d\d+(?:\s*[+-]\s*\d+)?)").unwrap();
+        static DICE_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+        let dice_re = DICE_RE.get_or_init(|| Regex::new(r"(\d+d\d+(?:\s*[+-]\s*\d+)?)").unwrap());
         let has_save = ability.save_dc.is_some();
         for cap in dice_re.captures_iter(&ability.description) {
             let expr = &cap[1];

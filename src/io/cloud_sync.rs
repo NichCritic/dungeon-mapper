@@ -134,12 +134,24 @@ pub fn load_state() -> CloudSyncState {
     }
 }
 
-/// Save cloud sync state to disk.
+/// Save cloud sync state to disk with owner-only permissions.
 pub fn save_state(state: &CloudSyncState) {
     let path = token_path();
     if let Ok(json) = serde_json::to_string_pretty(state) {
-        let _ = std::fs::write(&path, json);
+        let _ = crate::io::save_load::atomic_write_private_file(&path, json.as_bytes());
     }
+}
+
+fn http_client() -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("HTTP client error: {}", e))
+}
+
+/// Validate a Google Drive file/folder ID before interpolating into URLs or queries.
+fn is_valid_drive_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// Start the OAuth2 login flow in a background thread.
@@ -163,13 +175,17 @@ fn perform_login() -> LoginResult {
         Err(e) => return LoginResult::Error(format!("Failed to bind local server: {}", e)),
     };
 
+    // Random CSRF state nonce
+    let expected_state = uuid::Uuid::new_v4().simple().to_string();
+
     // Build the authorization URL
     let auth_url = format!(
-        "{}?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent",
+        "{}?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&access_type=offline&prompt=consent",
         AUTH_URL,
         urlenc(CLIENT_ID),
         urlenc(REDIRECT_URI),
         urlenc(SCOPES),
+        urlenc(&expected_state),
     );
 
     // Open browser
@@ -177,57 +193,85 @@ fn perform_login() -> LoginResult {
         return LoginResult::Error(format!("Failed to open browser: {}", e));
     }
 
-    // Wait for the redirect (with timeout)
-    listener.set_nonblocking(false).ok();
-    let stream = match listener.accept() {
-        Ok((stream, _)) => stream,
-        Err(e) => return LoginResult::Error(format!("Failed to accept connection: {}", e)),
-    };
-
-    let mut reader = std::io::BufReader::new(&stream);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).is_err() {
-        return LoginResult::Error("Failed to read request".into());
-    }
-
-    // Extract the authorization code from the URL
-    let code = extract_code(&request_line);
-
-    // Send a response to the browser
-    let response_body = "<html><body><h2>Login successful!</h2><p>You can close this tab and return to Dungeon Mapper.</p></body></html>";
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        response_body.len(),
-        response_body
-    );
-    let mut writer = stream;
-    let _ = writer.write_all(response.as_bytes());
-    let _ = writer.flush();
-    drop(writer);
-    drop(listener);
-
-    let Some(code) = code else {
-        return LoginResult::Error("No authorization code received".into());
+    // Wait for the redirect with a real 3-minute timeout, ignoring non-callback requests (e.g. /favicon.ico)
+    listener.set_nonblocking(true).ok();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    let code = loop {
+        if std::time::Instant::now() >= deadline {
+            return LoginResult::Error("Login timed out waiting for browser callback".into());
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).ok();
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+                stream.set_write_timeout(Some(std::time::Duration::from_secs(5))).ok();
+                let mut reader = std::io::BufReader::new(&stream);
+                let mut request_line = String::new();
+                if std::io::Read::take(&mut reader, 8192).read_line(&mut request_line).is_err() {
+                    continue;
+                }
+                let path = request_line.split_whitespace().nth(1).unwrap_or("");
+                if !path.starts_with("/oauth/callback") {
+                    let mut writer = stream;
+                    let _ = writer.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                }
+                let (code, state_param) = extract_code_and_state(&request_line);
+                let ok = code.is_some() && state_param.as_deref() == Some(expected_state.as_str());
+                let response_body = if ok {
+                    "<html><body><h2>Login successful!</h2><p>You can close this tab and return to Dungeon Mapper.</p></body></html>"
+                } else {
+                    "<html><body><h2>Login failed</h2><p>Invalid or cancelled OAuth response. You can close this tab.</p></body></html>"
+                };
+                let response = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    if ok { 200 } else { 400 },
+                    if ok { "OK" } else { "Bad Request" },
+                    response_body.len(),
+                    response_body
+                );
+                let mut writer = stream;
+                let _ = writer.write_all(response.as_bytes());
+                let _ = writer.flush();
+                drop(writer);
+                drop(listener);
+                if !ok {
+                    return LoginResult::Error("OAuth state mismatch or missing authorization code".into());
+                }
+                break code.unwrap();
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return LoginResult::Error(format!("Failed to accept connection: {}", e)),
+        }
     };
 
     // Exchange code for tokens
     exchange_code(&code)
 }
 
-fn extract_code(request_line: &str) -> Option<String> {
-    // Request line looks like: GET /oauth/callback?code=XYZ&scope=... HTTP/1.1
-    let path = request_line.split_whitespace().nth(1)?;
-    let query = path.split('?').nth(1)?;
+fn extract_code_and_state(request_line: &str) -> (Option<String>, Option<String>) {
+    // Request line looks like: GET /oauth/callback?code=XYZ&state=ABC HTTP/1.1
+    let Some(path) = request_line.split_whitespace().nth(1) else { return (None, None) };
+    let Some(query) = path.split('?').nth(1) else { return (None, None) };
+    let mut code = None;
+    let mut state = None;
     for param in query.split('&') {
         if let Some(value) = param.strip_prefix("code=") {
-            return Some(urldec(value));
+            code = Some(urldec(value));
+        } else if let Some(value) = param.strip_prefix("state=") {
+            state = Some(urldec(value));
         }
     }
-    None
+    (code, state)
 }
 
 fn exchange_code(code: &str) -> LoginResult {
-    let client = reqwest::blocking::Client::new();
+    let client = match http_client() {
+        Ok(c) => c,
+        Err(e) => return LoginResult::Error(e),
+    };
     let params = [
         ("code", code),
         ("client_id", CLIENT_ID),
@@ -264,7 +308,7 @@ fn refresh_access_token(state: &mut CloudSyncState) -> Result<(), String> {
     let tokens = state.tokens.as_ref().ok_or("Not logged in")?;
     let refresh_token = tokens.refresh_token.as_ref().ok_or("No refresh token")?;
 
-    let client = reqwest::blocking::Client::new();
+    let client = http_client()?;
     let params = [
         ("refresh_token", refresh_token.as_str()),
         ("client_id", CLIENT_ID),
@@ -294,6 +338,7 @@ fn refresh_access_token(state: &mut CloudSyncState) -> Result<(), String> {
         tokens.access_token = access_token;
         tokens.expires_at = now_unix() + expires_in;
     }
+    save_state(state);
     Ok(())
 }
 
@@ -309,10 +354,12 @@ fn ensure_valid_token(state: &mut CloudSyncState) -> Result<String, String> {
 /// Find or create the "Dungeon Mapper" folder in Drive root.
 fn ensure_drive_folder(state: &mut CloudSyncState, token: &str) -> Result<String, String> {
     if let Some(id) = &state.drive_folder_id {
-        return Ok(id.clone());
+        if is_valid_drive_id(id) {
+            return Ok(id.clone());
+        }
     }
 
-    let client = reqwest::blocking::Client::new();
+    let client = http_client()?;
 
     // Search for existing folder
     let query = format!("name='{}' and mimeType='application/vnd.google-apps.folder' and trashed=false", DRIVE_FOLDER_NAME);
@@ -321,9 +368,12 @@ fn ensure_drive_folder(state: &mut CloudSyncState, token: &str) -> Result<String
         .query(&[("q", query.as_str()), ("fields", "files(id,name)")])
         .send()
         .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("Drive folder search failed ({})", resp.status()));
+    }
     let json: serde_json::Value = resp.json().map_err(|e| e.to_string())?;
     if let Some(file) = json["files"].as_array().and_then(|f| f.first()) {
-        let id = file["id"].as_str().unwrap_or("").to_string();
+        let id = file["id"].as_str().ok_or("No folder id in search result")?.to_string();
         state.drive_folder_id = Some(id.clone());
         return Ok(id);
     }
@@ -338,6 +388,9 @@ fn ensure_drive_folder(state: &mut CloudSyncState, token: &str) -> Result<String
         .json(&metadata)
         .send()
         .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("Drive folder creation failed ({})", resp.status()));
+    }
     let json: serde_json::Value = resp.json().map_err(|e| e.to_string())?;
     let id = json["id"].as_str().ok_or("No folder id in response")?.to_string();
     state.drive_folder_id = Some(id.clone());
@@ -352,12 +405,15 @@ fn upload_to_drive(
     file_name: &str,
     content: &str,
 ) -> Result<String, String> {
-    let client = reqwest::blocking::Client::new();
+    let client = http_client()?;
     let folder_id = ensure_drive_folder(state, token)?;
 
     if let Some(file_id) = &state.drive_file_id {
+        if !is_valid_drive_id(file_id) {
+            return Err("Invalid Drive file ID".into());
+        }
         // Update existing file
-        let url = format!("{}?uploadType=media", DRIVE_UPLOAD_URL.to_string() + "/" + file_id);
+        let url = format!("{}/{}?uploadType=media", DRIVE_UPLOAD_URL, file_id);
         let resp = client.patch(&url)
             .bearer_auth(token)
             .header("Content-Type", "application/json")
@@ -371,12 +427,12 @@ fn upload_to_drive(
         }
         Ok(file_id.clone())
     } else {
-        // Create new file (multipart upload)
+        // Create new file (multipart upload with random boundary)
         let metadata = serde_json::json!({
             "name": file_name,
             "parents": [folder_id],
         });
-        let boundary = "dungeon_mapper_boundary";
+        let boundary = format!("dm_{}", uuid::Uuid::new_v4().simple());
         let body = format!(
             "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{}\r\n--{boundary}\r\nContent-Type: application/json\r\n\r\n{}\r\n--{boundary}--",
             serde_json::to_string(&metadata).unwrap_or_default(),
@@ -405,7 +461,10 @@ fn upload_to_drive(
 /// Download a campaign file from Drive.
 /// Returns the JSON content as a string.
 fn download_from_drive(token: &str, file_id: &str) -> Result<String, String> {
-    let client = reqwest::blocking::Client::new();
+    if !is_valid_drive_id(file_id) {
+        return Err("Invalid Drive file ID".into());
+    }
+    let client = http_client()?;
     let url = format!("{}/{}?alt=media", DRIVE_FILES_URL, file_id);
     let resp = client.get(&url)
         .bearer_auth(token)
@@ -462,9 +521,13 @@ pub fn sync_push(
                     };
                 }
             }
-            Err(_) => {
-                // File might have been deleted — proceed with upload as new
+            Err(e) if e.contains("404") => {
+                // File was deleted on Drive — proceed with upload as new
                 state.drive_file_id = None;
+            }
+            Err(e) => {
+                // Transient error — do not drop drive_file_id or create duplicates
+                return SyncResult::Error(e);
             }
         }
     }
@@ -514,35 +577,6 @@ pub fn sync_pull(state: &mut CloudSyncState, local_version: u64) -> SyncResult {
     }
 }
 
-/// Spawn a background push operation.
-pub fn sync_push_async(
-    mut state: CloudSyncState,
-    campaign_json: String,
-    campaign_name: String,
-    local_version: u64,
-) -> mpsc::Receiver<(SyncResult, CloudSyncState)> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let result = sync_push(&mut state, &campaign_json, &campaign_name, local_version);
-        let _ = tx.send((result, state));
-    });
-    rx
-}
-
-/// Spawn a background pull operation.
-pub fn sync_pull_async(
-    mut state: CloudSyncState,
-    local_version: u64,
-) -> mpsc::Receiver<(SyncResult, CloudSyncState)> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let result = sync_pull(&mut state, local_version);
-        let _ = tx.send((result, state));
-    });
-    rx
-}
-
-
 /// A file listing from the Drive folder.
 #[derive(Clone, Debug)]
 pub struct DriveFile {
@@ -555,13 +589,19 @@ pub fn list_drive_files(state: &mut CloudSyncState) -> Result<Vec<DriveFile>, St
     let token = ensure_valid_token(state)?;
     let folder_id = ensure_drive_folder(state, &token)?;
 
-    let client = reqwest::blocking::Client::new();
+    let client = http_client()?;
+    if !is_valid_drive_id(&folder_id) {
+        return Err("Invalid Drive folder ID".into());
+    }
     let query = format!("'{}' in parents and trashed=false", folder_id);
     let resp = client.get(DRIVE_FILES_URL)
         .bearer_auth(&token)
         .query(&[("q", query.as_str()), ("fields", "files(id,name)")])
         .send()
         .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("Drive list failed ({})", resp.status()));
+    }
     let json: serde_json::Value = resp.json().map_err(|e| e.to_string())?;
     let files = json["files"].as_array()
         .map(|arr| arr.iter().filter_map(|f| {
@@ -572,18 +612,6 @@ pub fn list_drive_files(state: &mut CloudSyncState) -> Result<Vec<DriveFile>, St
         }).collect())
         .unwrap_or_default();
     Ok(files)
-}
-
-/// List Drive files in the background.
-pub fn list_drive_files_async(
-    mut state: CloudSyncState,
-) -> mpsc::Receiver<(Result<Vec<DriveFile>, String>, CloudSyncState)> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let result = list_drive_files(&mut state);
-        let _ = tx.send((result, state));
-    });
-    rx
 }
 
 /// Download a specific file from Drive by ID.
@@ -598,19 +626,6 @@ pub fn open_from_drive(state: &mut CloudSyncState, file_id: &str) -> Result<Stri
     state.synced_version = remote_version;
     save_state(state);
     Ok(content)
-}
-
-/// Open a file from Drive in the background.
-pub fn open_from_drive_async(
-    mut state: CloudSyncState,
-    file_id: String,
-) -> mpsc::Receiver<(Result<String, String>, CloudSyncState)> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let result = open_from_drive(&mut state, &file_id);
-        let _ = tx.send((result, state));
-    });
-    rx
 }
 
 // --- Utility functions ---

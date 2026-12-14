@@ -210,17 +210,17 @@ impl DungeonGraph {
     /// Returns the parent room ID if this room is a child in a containment group.
     pub fn parent_of(&self, room_id: &str) -> Option<&str> {
         self.groups.iter()
-            .find(|g| g.parent_room_id.is_some() && g.room_ids.contains(&room_id.to_string()))
+            .find(|g| g.parent_room_id.is_some() && g.room_ids.iter().any(|id| id == room_id))
             .and_then(|g| g.parent_room_id.as_deref())
     }
 
     /// Returns the nesting depth of a room (0 = top-level, 1 = inside a container, etc.).
     pub fn nesting_depth(&self, room_id: &str) -> u32 {
         let mut depth = 0;
-        let mut current = room_id.to_string();
-        while let Some(parent) = self.parent_of(&current) {
+        let mut current = room_id;
+        while let Some(parent) = self.parent_of(current) {
             depth += 1;
-            current = parent.to_string();
+            current = parent;
             if depth > 20 { break; } // cycle guard
         }
         depth
@@ -228,7 +228,7 @@ impl DungeonGraph {
 
     /// Returns true if this room is a container (has children in a containment group).
     pub fn is_container(&self, room_id: &str) -> bool {
-        self.groups.iter().any(|g| g.parent_room_id.as_deref() == Some(room_id))
+        self.groups.iter().any(|g| g.parent_room_id.as_deref() == Some(room_id) && !g.room_ids.is_empty())
     }
 
     /// Returns the containment group for a given parent room, if any.
@@ -259,15 +259,54 @@ impl DungeonGraph {
     /// so a cycle would run until the stack overflows.
     pub fn containment_cycle(&self) -> Option<String> {
         let label = |id: &str| self.room_by_id(id).map(|r| r.label.as_str()).unwrap_or("?");
+        // Build directed child -> parents map across ALL containment groups so a cycle
+        // formed via a room appearing in multiple groups cannot slip past validation.
+        let mut parents_of: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+        for g in &self.groups {
+            if let Some(parent) = g.parent_room_id.as_deref() {
+                for child in &g.room_ids {
+                    parents_of.entry(child.as_str()).or_default().push(parent);
+                }
+            }
+        }
+        // 3-color DFS: 0 = unvisited, 1 = on stack, 2 = done
+        let mut color: std::collections::HashMap<&str, u8> = std::collections::HashMap::new();
+        let mut stack: Vec<&str> = Vec::new();
+        fn dfs<'a>(
+            node: &'a str,
+            parents_of: &std::collections::HashMap<&'a str, Vec<&'a str>>,
+            color: &mut std::collections::HashMap<&'a str, u8>,
+            stack: &mut Vec<&'a str>,
+        ) -> Option<Vec<&'a str>> {
+            color.insert(node, 1);
+            stack.push(node);
+            if let Some(parents) = parents_of.get(node) {
+                for &parent in parents {
+                    match color.get(parent).copied().unwrap_or(0) {
+                        1 => {
+                            if let Some(start) = stack.iter().position(|&id| id == parent) {
+                                let mut loop_path = stack[start..].to_vec();
+                                loop_path.push(parent);
+                                return Some(loop_path);
+                            }
+                        }
+                        0 => {
+                            if let Some(found) = dfs(parent, parents_of, color, stack) {
+                                return Some(found);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            stack.pop();
+            color.insert(node, 2);
+            None
+        }
         for room in &self.rooms {
-            // Walk outwards. Each step either finds a room already on the chain
-            // (a cycle) or adds a new one, so the walk always terminates.
-            let mut chain: Vec<&str> = vec![room.id.as_str()];
-            let mut current = room.id.as_str();
-            while let Some(parent) = self.parent_of(current) {
-                if let Some(start) = chain.iter().position(|&id| id == parent) {
-                    let mut loop_path = chain[start..].to_vec();
-                    loop_path.push(parent);
+            let id = room.id.as_str();
+            if color.get(id).copied().unwrap_or(0) == 0 {
+                if let Some(loop_path) = dfs(id, &parents_of, &mut color, &mut stack) {
                     let rendered: Vec<String> =
                         loop_path.iter().map(|id| format!("'{}'", label(id))).collect();
                     return Some(format!(
@@ -275,8 +314,6 @@ impl DungeonGraph {
                         rendered.join(" is inside "),
                     ));
                 }
-                chain.push(parent);
-                current = parent;
             }
         }
         None

@@ -68,18 +68,21 @@ mod tests {
         assert_eq!(corridors.len(), 6, "Should have 6 corridors for K4");
 
         // With adjacent placement, some corridors may be invalid (direct wall connections).
-        // Valid corridors must not overlap each other.
+        // Corridors that routed validly must remain valid after recheck_corridor_overlaps.
+        let initially_valid: std::collections::HashSet<String> = corridors.iter()
+            .filter(|c| !c.invalid)
+            .map(|c| c.connection_id.clone())
+            .collect();
         let mut full_layout = layout.clone();
         full_layout.corridors = corridors;
         full_layout.recheck_corridor_overlaps();
         for c in &full_layout.corridors {
-            if c.invalid {
-                continue; // Invalid corridors (can't route between adjacent rooms) are expected
+            if !initially_valid.contains(&c.connection_id) {
+                continue;
             }
             let edge = graph.connection_by_id(&c.connection_id).unwrap();
             let src = graph.room_by_id(&edge.source_room_id).unwrap().label.clone();
             let tgt = graph.room_by_id(&edge.target_room_id).unwrap().label.clone();
-            // Re-check after recheck_corridor_overlaps — valid corridors shouldn't overlap
             assert!(!c.invalid, "Valid corridor {} -> {} overlaps another!", src, tgt);
         }
         println!("Valid corridors: {}/6", valid_count);

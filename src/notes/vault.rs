@@ -174,14 +174,19 @@ impl NoteVault {
                 }
             };
             for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else { continue };
+                // Never follow symlinks: prevents directory loops and reading/writing outside the vault
+                if ft.is_symlink() {
+                    continue;
+                }
                 let path = entry.path();
-                if path.is_dir() {
+                if ft.is_dir() {
                     // Obsidian's own metadata folder is not ours to read.
                     if path.file_name().is_some_and(|n| n == ".obsidian") {
                         continue;
                     }
                     stack.push(path);
-                } else if path.extension().is_some_and(|e| e == "md") {
+                } else if ft.is_file() && path.extension().is_some_and(|e| e == "md") {
                     match std::fs::read_to_string(&path) {
                         Ok(raw) => self.insert_from_disk(root, path, &raw),
                         Err(e) => self.last_error = Some(format!("{}: {}", path.display(), e)),
@@ -435,7 +440,13 @@ impl NoteVault {
     fn rename_for(&self, bind: &NoteBind, title: &str, map_folder: Option<&str>) -> Option<(String, String)> {
         let note = self.notes.values().find(|n| n.bind.as_ref() == Some(bind))?;
         let wanted_title = sanitize(title);
-        if note.title == wanted_title {
+        // If already named `wanted_title` or a collision-suffixed variant `wanted_title N`
+        // (e.g. duplicate room names), keep it stable rather than incrementing N on every sync.
+        let already_matches = note.title == wanted_title
+            || note.title.strip_prefix(&wanted_title)
+                .and_then(|rest| rest.strip_prefix(' '))
+                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        if already_matches {
             return None;
         }
         let old_id = note.id.clone();
@@ -471,13 +482,16 @@ impl NoteVault {
     pub fn flush(&mut self) {
         let Some(root) = self.root.clone() else { return };
 
+        let mut failed_tombstones = Vec::new();
         for path in std::mem::take(&mut self.tombstones) {
             if path.exists() {
                 if let Err(e) = std::fs::remove_file(&path) {
                     self.last_error = Some(format!("delete {}: {}", path.display(), e));
+                    failed_tombstones.push(path);
                 }
             }
         }
+        self.tombstones = failed_tombstones;
 
         if self.dirty.is_empty() {
             return;
@@ -487,6 +501,7 @@ impl NoteVault {
             return;
         }
 
+        let mut failed_dirty = HashSet::new();
         for id in std::mem::take(&mut self.dirty) {
             let Some(note) = self.notes.get(&id) else { continue };
             // Never leave an empty file behind for a note nobody wrote in.
@@ -496,22 +511,31 @@ impl NoteVault {
             if let Some(parent) = note.path.parent() {
                 if let Err(e) = std::fs::create_dir_all(parent) {
                     self.last_error = Some(format!("{}: {}", parent.display(), e));
+                    failed_dirty.insert(id);
                     continue;
                 }
             }
             let contents = match &note.bind {
-                Some(bind) => format!(
-                    "---\n{}: {}\n---\n\n{}",
-                    bind.frontmatter_key(),
-                    bind.frontmatter_value(),
-                    note.body
-                ),
+                Some(bind) => {
+                    let safe_val: String = bind.frontmatter_value()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .collect();
+                    format!(
+                        "---\n{}: {}\n---\n\n{}",
+                        bind.frontmatter_key(),
+                        safe_val,
+                        note.body
+                    )
+                }
                 None => note.body.clone(),
             };
-            if let Err(e) = std::fs::write(&note.path, contents) {
+            if let Err(e) = crate::io::save_load::atomic_write_file(&note.path, contents.as_bytes()) {
                 self.last_error = Some(format!("{}: {}", note.path.display(), e));
+                failed_dirty.insert(id);
             }
         }
+        self.dirty = failed_dirty;
     }
 }
 
@@ -526,13 +550,25 @@ fn relative_id(root: &Path, path: &Path) -> String {
 fn sanitize(title: &str) -> String {
     let cleaned: String = title
         .chars()
+        .filter(|c| !c.is_control())
         .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '-' } else { c })
         .collect();
     let trimmed = cleaned.trim().trim_matches('.').trim();
     if trimmed.is_empty() {
-        "Untitled".to_string()
+        return "Untitled".to_string();
+    }
+    let truncated: String = trimmed.chars().take(80).collect();
+    let upper = truncated.to_ascii_uppercase();
+    let is_windows_reserved = matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    );
+    if is_windows_reserved {
+        format!("_{}", truncated)
     } else {
-        trimmed.chars().take(80).collect()
+        truncated
     }
 }
 

@@ -5,7 +5,7 @@ use crate::render::decor::{draw_decor, DecorPalette, PainterSink};
 use crate::render::themed::RenderOptions;
 use crate::render::bg_cache::CacheSpec;
 use crate::ui::canvas_common::{handle_pan_zoom, ViewState, COLOR_PLACEHOLDER_TEXT};
-use crate::ui::spatial_view::collect_floors;
+use crate::model::layout_ops::collect_floors;
 use crate::util::{ViewTransform, DECOR_HALF_SIZE, GRID_PX};
 
 use crate::render::bg_cache::BackgroundRenderCache;
@@ -537,15 +537,11 @@ pub fn decor_sidebar(ui: &mut egui::Ui, dungeon: &mut Dungeon, state: &mut Decor
         ui.add_space(4.0);
 
         // Search field
-        let search_response = ui.add(
+        let _search_response = ui.add(
             egui::TextEdit::singleline(&mut state.decor_search)
                 .hint_text("Search objects...")
                 .desired_width(ui.available_width()),
         );
-        // Auto-focus the search field when browser opens
-        if search_response.gained_focus() || !search_response.lost_focus() {
-            search_response.request_focus();
-        }
 
         ui.add_space(4.0);
 
@@ -932,12 +928,9 @@ pub fn decor_sidebar(ui: &mut egui::Ui, dungeon: &mut Dungeon, state: &mut Decor
         egui::ComboBox::from_id_salt("decor_floor_select")
             .selected_text(&label)
             .show_ui(ui, |ui| {
-                if ui.selectable_value(&mut state.current_floor, None, "All Floors").changed() {}
+                ui.selectable_value(&mut state.current_floor, None, "All Floors");
                 for f in &floors {
-                    let mut val = Some(*f);
-                    if ui.selectable_value(&mut val, Some(*f), format!("Floor {}", f)).clicked() {
-                        state.current_floor = Some(*f);
-                    }
+                    ui.selectable_value(&mut state.current_floor, Some(*f), format!("Floor {}", f));
                 }
             });
     }
